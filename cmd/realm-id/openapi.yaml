@@ -229,7 +229,7 @@ info:
     TOTP typed at sign-in does not count. A `412` is never cached by
     `Idempotency-Key`. Some existing bindings will be disabled; the release
     notice lists which.
-  version: 0.70.0
+  version: 0.71.0
   contact:
     name: RealmID
     url: https://realmid.dev
@@ -487,6 +487,19 @@ components:
             Optional. Emitted by the `POST /auth/token` tenant-mint 412 only; the step-up gate and
             `POST /auth/mfa/challenge` 412s do not carry it (they bind the tenant inside the
             challenge token). No SDK reads it from a 412.
+        methods:
+          type: array
+          items: { type: string, enum: [totp, otp, passkey] }
+          description: >
+            Optional. The second factors the minted challenge accepts, the same list
+            `POST /auth/mfa/challenge` offers for that membership (ADR-126 D1.3: `totp` when a
+            confirmed authenticator exists, the realm-enabled `otp`, `passkey` when a usable
+            passkey is anchored at the row). Emitted on `mfa_required` from `POST /auth/token`
+            (owner ruling 2026-12-03, reversing ADR-126 Q-A: the person already passed the first
+            factor), on the ADR-096 step-up gate's `412 mfa_required`, and on the `412 mfa_required`
+            of the step-up gates (passkey add/delete, TOTP enrol) and the user-API-key exchange. ABSENT on
+            `mfa_registration_required` and when the list could not be computed: absent means
+            "unknown", never "none".
 
     SessionSummary:
       type: object
@@ -562,6 +575,20 @@ components:
             user's enrollment and the role/realm requirements —
             `computeMFAMethods`, ADR-059/075). Empty/omitted when no
             method-specific requirement applies.
+        passkey_second_factor_only:
+          type: boolean
+          description: >-
+            ADR-126 D1.4/D1.7. Sent only to a PASSKEY session, on the one
+            organization its passkey belongs to (a passkey reaches its own
+            membership only, ADR-126 O-4), when that organization can no longer
+            be opened by the passkey alone: it gained an `active` or `suspended`
+            domain grant after the sign-in (a tenant identity provider alone
+            does not count), or the realm turned password sign-in off.
+            `POST /auth/token` for it answers `403 passkey_second_factor_only`
+            or `403 passkey_sign_in_disabled`. The passkey still answers its MFA
+            challenge there. Independent of `outside_session_confinement`.
+            Offer "sign in with your organization's account" (or another
+            method). Absent means false.
 
     LoginRequest:
       type: object
@@ -572,8 +599,8 @@ components:
         discriminates which credentials are presented and which
         subject class the issued tokens carry.
 
-        Inbound bearer rules (R60): `provider_token`, `password`, `otp` — the
-        **people grants**, the only ones this route serves. Require
+        Inbound bearer rules (R60): `provider_token`, `password`, `otp`,
+        `passkey` — the **people grants**, the only ones this route serves. Require
         `Authorization: Bearer <platform token>` (the realm's BFF /
         partner-backend gate, ADR-041 + ADR-047). Realm is resolved from the
         bearer's `realm_id` claim; body `realm_id` is ignored.
@@ -609,18 +636,21 @@ components:
         - $ref: '#/components/schemas/LoginRequestProviderToken'
         - $ref: '#/components/schemas/LoginRequestPassword'
         - $ref: '#/components/schemas/LoginRequestOTP'
+        - $ref: '#/components/schemas/LoginRequestPasskey'
       discriminator:
         propertyName: grant_type
         mapping:
           provider_token:    '#/components/schemas/LoginRequestProviderToken'
           password:          '#/components/schemas/LoginRequestPassword'
           otp:               '#/components/schemas/LoginRequestOTP'
+          passkey:           '#/components/schemas/LoginRequestPasskey'
       properties:
         grant_type:
           type: string
-          enum: [provider_token, password, otp, user_api_key]
+          enum: [provider_token, password, otp, passkey, user_api_key]
           description: |
-            The people grants are `provider_token`, `password` and `otp`.
+            The people grants are `provider_token`, `password`, `otp` and
+            `passkey` (ADR-126).
             `user_api_key` is listed ONLY so a legacy body still validates and
             gets its coded refusal: every bot grant (this one, `api_key`,
             `platform_api_key`, the token exchange) answers
@@ -806,6 +836,9 @@ components:
             This is a hint about WHERE TO LOOK, never about who the caller is:
             the resolved user's own `tenant_id` governs everything downstream,
             and the password still has to be right in that namespace.
+            On `grant_type=passkey` it is NOT a hint but binding: a passkey
+            anchored in another organization is `403 passkey_wrong_org`
+            (ADR-126 D1.7).
 
             Neither source yielding a tenant on a username login is
             `400 tenant_required` — a NAMED code, not a generic credential
@@ -817,6 +850,66 @@ components:
         identifier: alice
         tenant_id: 018f0c9f-2c1f-7c6c-9a0b-3a8b1d4c2f00
         presented: correct-horse-battery-staple
+
+    LoginRequestPasskey:
+      type: object
+      required: [grant_type, ceremony_id, credential]
+      description: |
+        Passkey sign-in (ADR-126). A discoverable-credential assertion: the
+        person is identified by the passkey, so there is no identifier. Call
+        `POST /auth/passkeys/login/begin` first, run the browser ceremony, and
+        send its `ceremony_id` and the assertion here. Inbound bearer: platform
+        access JWT. Checked at the head, in this order and BEFORE the assertion
+        is read: the realm's `passkeys.enabled` (`403 passkeys_disabled`),
+        `passkeys.rp_id` (`409 passkey_rp_id_unset`), and the realm's
+        `password_login_enabled` (`403 passkey_sign_in_disabled`: a passkey
+        signs a person in on its own only while password sign-in is on; it
+        stays a second factor otherwise, ADR-126 D1.6). Requires user
+        verification. A passkey belongs to ONE membership, the one it was
+        registered from (ADR-126 O-4): the answer is the ordinary
+        `LoginResponse` for that organization only, then the usual MFA gate;
+        a passkey sign-in satisfies MFA for `mfa_session_ttl_seconds` without
+        `accept_provider_mfa`. **A `tenant_id` naming another organization is
+        REFUSED** (owner, 2026-11-29; ADR-126 D1.7): after the assertion
+        verified, the answer is `403 passkey_wrong_org` and no session is
+        created. Its error object carries only `code` and `message`; it never
+        names, or carries the id of, the organization the passkey belongs to.
+        This check runs before the domain-SSO check below. With no `tenant_id`
+        the passkey's own organization is used. Every assertion failure, including a suspended membership,
+        is the same `401 invalid_credentials` (no enumeration). When the
+        passkey's organization is a domain-SSO org (it holds an `active` or
+        `suspended` domain grant, whatever its sign-up mode; a tenant identity
+        provider alone does not count; ADR-126 D1.7) the login answers
+        `403 passkey_second_factor_only` with `tenant_id` in the error object
+        and creates no session: sign in with the organization's account and
+        use the passkey at the MFA step.
+
+        Tokens minted from a passkey session carry `amr: ["passkey"]`, plus
+        `"mfa"` when the token's `mfa_at` is set, exactly as other sessions
+        carry their method name (ADR-126 D4). `passkey` is a RealmID method
+        string, not an RFC 8176 value; a partner that keys on `amr` must accept
+        it. A device session approved from a passkey session carries
+        `amr: ["device"]`, as every device session does.
+      properties:
+        grant_type: { type: string, enum: [passkey] }
+        ceremony_id:
+          type: string
+          description: The `ceremony_id` from `POST /auth/passkeys/login/begin`.
+        credential:
+          type: object
+          additionalProperties: true
+          description: '`AuthenticationResponseJSON`, the browser''s WebAuthn assertion, passed through unchanged.'
+        tenant_id:
+          type: string
+          format: uuid
+          description: |
+            Optional. The organization the sign-in page is pinned to. When it is
+            not the passkey's organization the login is refused
+            `403 passkey_wrong_org` (no organization named; ADR-126 D1.7).
+      example:
+        grant_type: passkey
+        ceremony_id: 7c1f0e52a9b34d6e8f21
+        credential: { id: AQIDBA, rawId: AQIDBA, type: public-key, response: {} }
 
     LoginRequestOTP:
       type: object
@@ -1056,6 +1149,13 @@ components:
       properties:
         status: { type: string, enum: [ok] }
         subject_type: { type: string, enum: [user, service] }
+        passkey_reenrol_suggested:
+          type: boolean
+          description: |
+            ADR-126 D6. `true` when the caller holds only ORPHANED passkeys
+            (registered under a relying-party id the realm no longer uses) and no
+            active one, in a realm with passkeys on. Offer a new registration.
+            Absent means false.
         revoked_sids:
           type: array
           items: { type: string }
@@ -1636,21 +1736,324 @@ components:
 
     MFAVerifyRequest:
       type: object
-      required: [mfa_challenge_token, code]
+      required: [mfa_challenge_token]
+      description: |
+        `code` is required for `method` `totp` and `otp` (the default is
+        `totp`) and is NOT sent for `method: passkey`, which carries
+        `ceremony_id` and `credential` instead (ADR-126). A request missing
+        what its method needs is a `400`.
       properties:
         mfa_challenge_token: { type: string }
-        code: { type: string }
+        code:
+          type: string
+          description: Required for `totp` and `otp`; omitted for `passkey`.
         method:
           type: string
-          enum: [totp, otp]
+          enum: [totp, otp, passkey]
           description: |
             Which MFA method this verify is completing. Defaults to
             `totp` for backward compatibility. Set `otp` to
             consume an OTP minted via `POST /auth/otp/issue`
             (gated by `realms.config.otp_mfa_enabled` and per-user /
-            per-role enrollment in `otp`). The first-factor
+            per-role enrollment in `otp`). Set `passkey` (ADR-126) to answer
+            with a WebAuthn assertion obtained from
+            `POST /auth/mfa/passkey/begin`, or, on an enrol-scoped challenge,
+            to finish `POST /auth/mfa/enroll/passkey/begin` (the verify
+            registers the passkey AND confirms MFA in one step). That enrol-scoped
+            verify locks the anchor user row and re-checks its session uncached,
+            as `register/finish` does (ADR-126 P1a, OQ-e): a verify whose session
+            a delink ended is refused `401 "invalid challenge token"`, the route's
+            answer for any revoked session, is not counted as an MFA miss, and
+            stores nothing (ADR-126 OQ-c, made exact by OQ-j, ruled). The first-factor
             login response's `methods[]` lists which values are valid
-            here for the current challenge.
+            here for the current challenge. `webauthn` is not a method name:
+            it stays `400`.
+        ceremony_id:
+          type: string
+          description: ADR-126. `method=passkey` only. The `ceremony_id` of the `begin` answer.
+        credential:
+          type: object
+          additionalProperties: true
+          description: |
+            ADR-126. `method=passkey` only. The browser's WebAuthn response
+            serialised as JSON (`AuthenticationResponseJSON` for a login-time or
+            step-up verify, `RegistrationResponseJSON` for an enrol-scoped one),
+            passed through unchanged.
+        email_recovery_codes:
+          type: boolean
+          default: false
+          description: |
+            ADR-126 D4 F4 rule 8. `method=passkey` on an ENROL-scoped challenge
+            only (ignored otherwise): the person's opt-in to receive ONE emailed
+            copy of the recovery codes this verify issues, at the membership's
+            first verified email. Sent inline, never stored in plaintext; the
+            answer reports `recovery_codes_emailed`. Default `false`.
+
+    PasskeyCeremony:
+      type: object
+      required: [ceremony_id, public_key, expires_at]
+      description: |
+        ADR-126 D3. The answer of every passkey `begin` route. `public_key` is the
+        WebAuthn `PublicKeyCredentialCreationOptionsJSON` (register and enrol) or
+        `PublicKeyCredentialRequestOptionsJSON` (login and MFA), handed to
+        `navigator.credentials.create()` / `.get()` as is. The ceremony is bound
+        to the realm, the purpose and the caller, lives
+        `min(effective challenge TTL, 300 s)` (the effective TTL is the realm's
+        `challenge_ttl_seconds` when it is above 0, else the server default of
+        5 minutes) and is consumed once; a missing,
+        expired, consumed or mismatched one is `400 passkey_ceremony_invalid`.
+      properties:
+        ceremony_id: { type: string }
+        public_key:
+          type: object
+          additionalProperties: true
+        expires_at: { type: string, format: date-time }
+        mfa_challenge_token:
+          type: string
+          description: |
+            `POST /auth/mfa/enroll/passkey/begin` only. An ENROLL-scoped challenge
+            token; finish the ceremony at `POST /auth/mfa/verify` with
+            `method: passkey`.
+
+    Passkey:
+      type: object
+      required: [type, id, name, created_at, backup_eligible, backup_state, transports, state, rp_id, sign_in]
+      description: |
+        ADR-126. A registered passkey. Also the shape of a `type: passkey` entry in
+        `GET /auth/mfa/authenticators`. Never carries the public key or
+        credential id. A passkey belongs to the ONE membership it was
+        registered from (ADR-126 O-4); the list shows the passkeys of the
+        membership the access token names, never another organization's.
+      properties:
+        type: { type: string, enum: [passkey] }
+        id: { type: string, format: uuid }
+        name:
+          type: string
+          description: The person's label; defaults to the authenticator's name, else `Passkey`.
+        aaguid:
+          type: string
+          format: uuid
+          nullable: true
+        authenticator_name:
+          type: string
+          description: |
+            The authenticator model's name from the issuer's built-in,
+            version-pinned model list (the same list as
+            `GET /platforms/{id}/passkeys/authenticator-models`, ADR-126 D5),
+            else `Passkey`. Display only.
+        created_at:
+          type: integer
+          format: int64
+          description: |
+            Unix seconds, the SAME encoding as the `totp` entry's `created_at` in
+            `GET /auth/mfa/authenticators` (ADR-126 D3), so one decoder reads
+            every entry of that mixed list before splitting on `type`.
+        last_used_at:
+          type: integer
+          format: int64
+          description: Unix seconds of the last sign-in or MFA answer with it; ABSENT when never used.
+        backup_eligible: { type: boolean }
+        backup_state: { type: boolean }
+        transports:
+          type: array
+          items: { type: string }
+        state:
+          type: string
+          enum: [active, orphaned]
+          description: |
+            `orphaned` means it was registered under a relying-party id that is
+            no longer the realm's. It is listed but cannot sign in; switching the
+            RP ID back makes it `active` again (ADR-126 D6).
+        rp_id: { type: string }
+        sign_in:
+          type: boolean
+          description: |
+            ADR-126 D3. Whether this passkey can sign its person in ON ITS OWN
+            right now: `false` when it is orphaned, the realm's passkeys are
+            off, the realm's password sign-in is off (ADR-126 D1.6), or its
+            organization is a domain-SSO org (D1.7). A `false` passkey still
+            answers MFA wherever it is usable. Display only; the server decides
+            at each ceremony.
+        recovery_codes:
+          type: array
+          items: { type: string }
+          description: |
+            `POST /auth/passkeys/register/finish` only, and only when this
+            passkey became the membership's FIRST second factor (ADR-126 F4).
+            Shown ONCE; they are not retrievable again. Codes are per
+            membership (ADR-126 O-2).
+        recovery_codes_emailed:
+          type: boolean
+          description: |
+            ADR-126 D4 F4 rule 8. Present only when the request set
+            `email_recovery_codes: true` AND this call issued `recovery_codes`.
+            `true`: one copy was sent to the membership's first verified email.
+            `false`: no verified email, or the send failed; the codes above are
+            still the person's only copy, so show them.
+
+    PasskeyRegisterFinishRequest:
+      type: object
+      required: [ceremony_id, credential]
+      properties:
+        ceremony_id: { type: string }
+        credential:
+          type: object
+          additionalProperties: true
+          description: '`RegistrationResponseJSON`, passed through unchanged.'
+        name:
+          type: string
+          maxLength: 120
+          description: Optional label; defaults to the authenticator's name.
+        email_recovery_codes:
+          type: boolean
+          default: false
+          description: |
+            ADR-126 D4 F4 rule 8 (the person's opt-in). When this call issues
+            recovery codes (the passkey is the membership's first second
+            factor), also email ONE copy of them to the membership's first
+            verified email. The message is sent inline and the codes are never
+            stored in plaintext; the answer reports `recovery_codes_emailed`.
+            Ignored when no codes are issued. Default `false`: nothing is sent.
+
+    AuthenticatorModelsResponse:
+      type: object
+      required: [list_version, models]
+      description: |
+        ADR-126 D5. The authenticator models the issuer can name, from a
+        version-pinned list built into the issuer (generated from one FIDO
+        Metadata Service snapshot plus a short hand-kept supplement); no
+        network fetch at request time. A model released after the snapshot is
+        missing until a later issuer release: enter its AAGUID by hand in
+        `passkeys.aaguid_allow_list`, which accepts any UUID.
+      properties:
+        list_version:
+          type: string
+          description: Identifies the snapshot, e.g. `mds3-no-112@2026-11-29`.
+        models:
+          type: array
+          description: Sorted by `name`.
+          items:
+            type: object
+            required: [aaguid, name]
+            properties:
+              aaguid: { type: string, format: uuid }
+              name: { type: string }
+
+    PasskeyRenameRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+
+    PasskeysConfig:
+      type: object
+      description: |
+        ADR-126 D2/D8. The realm's passkey settings, under the `passkeys` key of
+        `RealmConfigPatch` / `RealmConfigView`. A partial object patches only
+        the keys it names. Changing a non-empty `rp_id` while passkeys are
+        registered under it is `409 passkey_rp_id_orphans` (with
+        `error.orphan_count`) unless the request carries `?confirm_orphans=N`.
+      properties:
+        enabled:
+          type: boolean
+          nullable: true
+          description: |
+            `null` or absent means ON (owner ruling R3). `false` stops every
+            ceremony (`403 passkeys_disabled`) and makes every credential unusable
+            for sign-in and MFA; nothing is deleted, and turning it on restores
+            them. Never refused as `last_browser_sign_in` (passkeys are not
+            counted as a browser sign-in).
+        rp_id:
+          type: string
+          description: |
+            The WebAuthn relying-party id, one per realm. Empty means passkeys are
+            inert (`409 passkey_rp_id_unset` on every ceremony). Must be one of
+            `GET /platforms/{id}/passkeys/rp-id-candidates`, else
+            `400 passkey_rp_id_not_proven`. A changed value must also be a valid
+            WebAuthn RP ID (no IP address, no trailing dot, no single label other
+            than `localhost`), else `400 invalid_config_value`. Changing a non-empty value while
+            passkeys are registered under the old one is
+            `409 passkey_rp_id_orphans` unless the PATCH carries
+            `?confirm_orphans=N` with the current count. Setting it back to
+            empty is allowed (it needs no candidate check) and is an RP ID change
+            like any other: with passkeys registered it needs the same
+            `confirm_orphans`. To pause passkeys without orphaning anything, set
+            `enabled: false` instead.
+        attestation:
+          type: string
+          enum: [none, required]
+          description: |
+            `none` (default): any authenticator. `required`: the attestation must
+            verify against FIDO metadata (`422 passkey_attestation_required`;
+            `503 passkey_metadata_unavailable` when no metadata copy is loaded, answered
+            at register/begin and re-checked at finish).
+            Applies to NEW registrations only; existing passkeys are untouched.
+        aaguid_allow_list:
+          type: array
+          items: { type: string, format: uuid }
+          description: |
+            Applies ONLY when `attestation` is `required`. Then, when non-empty,
+            only these authenticator models may register
+            (`422 passkey_authenticator_not_allowed`). Under `attestation: none`
+            the list is stored but has no effect, because an unattested AAGUID is
+            self-reported by the authenticator and proves nothing.
+
+    RelatedOrigin:
+      type: object
+      required: [origin, status]
+      properties:
+        origin: { type: string, example: 'https://app.example.com' }
+        status:
+          type: string
+          enum: [pending, served, not_served, suspended]
+          description: |
+            `pending` was never checked. `served` means the RP ID's
+            `/.well-known/webauthn` lists it, and only a `served` origin is
+            accepted by a ceremony. `not_served` means the last check did not
+            find it. `suspended` means the daily check could not reach the file
+            for over 3 days (the last definite answer is older); it is not
+            accepted by a ceremony, passkeys are untouched, and a later `served`
+            answer reinstates it.
+        checked_at: { type: string, format: date-time, nullable: true }
+        failure: { type: string, nullable: true }
+
+    RelatedOriginsResponse:
+      type: object
+      required: [origins]
+      properties:
+        origins:
+          type: array
+          items: { $ref: '#/components/schemas/RelatedOrigin' }
+        well_known_json:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: |
+            The exact `{"origins": [...]}` document to host at
+            `https://<rp_id>/.well-known/webauthn`. Present whenever the realm
+            has an RP ID (always on the PUT and the check, which answer
+            `409 passkey_rp_id_unset` otherwise). Absent or null only on the
+            GET of a realm with no RP ID, which answers `origins: []`.
+
+    RPIDCandidates:
+      type: object
+      required: [candidates]
+      properties:
+        candidates:
+          type: array
+          items:
+            type: object
+            required: [rp_id, source]
+            properties:
+              rp_id: { type: string }
+              source:
+                type: string
+                enum: [domain_mapping, hosted_subdomain, hosted_apex]
+                description: |
+                  `domain_mapping`: a proven host mapped to this realm.
+                  `hosted_subdomain`: `<slug>` under the hosted apex.
+                  `hosted_apex`: the hosted apex itself, offered only to a realm
+                  that already holds it.
 
     MFAVerifyResponse:
       type: object
@@ -1693,6 +2096,26 @@ components:
         reenroll_required:
           type: boolean
           description: Recovery-code redeem only (ADR-077), the old authenticator is cleared.
+        passkey_reenrol_suggested:
+          type: boolean
+          description: |
+            ADR-126 D6. `true` when the caller holds only ORPHANED passkeys (registered
+            under a relying-party id the realm no longer uses) and no active one, in
+            a realm with passkeys on. Offer a new registration. Absent means false.
+        recovery_codes:
+          type: array
+          items: { type: string }
+          description: |
+            ADR-126 F4. Present only on the enrol-scoped verify
+            (`method: passkey`) that made a passkey the membership's FIRST second
+            factor. Shown once.
+        recovery_codes_emailed:
+          type: boolean
+          description: |
+            ADR-126 D4 F4 rule 8. Present only when the request set
+            `email_recovery_codes: true` AND this verify issued
+            `recovery_codes`. `false` means no verified email or the send
+            failed; the codes on screen are then the only copy.
 
     MFAChallengeResponse:
       type: object
@@ -1708,8 +2131,13 @@ components:
         mfa_challenge_token: { type: string }
         methods:
           type: array
-          items: { type: string, enum: [totp] }
-          description: Supported challenge methods. Today only `totp`.
+          items: { type: string, enum: [totp, otp, passkey] }
+          description: |
+            Supported challenge methods, as the caller can answer them
+            (`computeMFAMethods`). `passkey` (ADR-126) appears when the realm has
+            passkeys on and the challenged membership has a usable passkey
+            registered from it; it is only ever offered on a challenge minted for
+            another reason, never the cause of one (ADR-126 O-6).
 
     # ---- partner OTP primitive (v0.6.0, proposal partner-otp-primitive.md) ----
 
@@ -2146,10 +2574,13 @@ components:
           items: { $ref: '#/components/schemas/PublicIdentityProvider' }
         credential_methods:
           type: array
-          items: { type: string, enum: [password, otp, otp_email] }
+          items: { type: string, enum: [password, otp, otp_email, passkey] }
           description: |
             The NON-IdP login methods this realm can actually complete:
-            `password` (ADR-104), `otp` (ADR-103; a code by SMS or WhatsApp) and
+            `password` (ADR-104), `passkey` (ADR-126 D8; present exactly when
+            the `passkey` object below is present AND its `sign_in` is true, i.e.
+            passkeys are on, an `rp_id` is set and the realm's password sign-in
+            is on), `otp` (ADR-103; a code by SMS or WhatsApp) and
             `otp_email` (ADR-123: a code by email; present exactly when
             `email_otp_login_enabled` is on, `email` is an identifying kind and the
             deployment has a real email transport).
@@ -2194,6 +2625,29 @@ components:
             and you must change it the first time you sign in".
           properties:
             require_verified_email: { type: boolean }
+        passkey:
+          type: object
+          description: |
+            ADR-126 D8. Present exactly when the realm's passkeys are on AND an
+            `rp_id` is set; ABSENT means "the server did not say", never "off".
+            `rp_id` is the relying-party id a passkey ceremony runs under, so a
+            screen can say which site's passkeys apply (and a client on a related
+            origin can decide whether to offer it). `sign_in` says whether a
+            passkey may sign a person in ON ITS OWN here: it follows the realm's
+            `password_login_enabled` (ADR-126 D1.6). When `false`, offer no
+            passkey sign-in button or autofill, but keep offering passkeys at the
+            MFA step and under Account & security. **When the page's
+            organization is known** (an organization-pinned sign-in page) and
+            it is a domain-SSO organization (an `active` or `suspended` domain
+            grant, ADR-126 D1.7), `sign_in` is `false` and `credential_methods`
+            omits `passkey` for that page (owner, 2026-11-29; ADR-126 D8). This
+            is a courtesy; the login refusal `403 passkey_second_factor_only` is
+            the guard. On a page with no organization, domain-SSO organizations
+            never show here.
+          required: [rp_id, sign_in]
+          properties:
+            rp_id: { type: string }
+            sign_in: { type: boolean }
         phone_channels:
           type: array
           items: { type: string, enum: [whatsapp, sms] }
@@ -2626,6 +3080,7 @@ components:
       type: object
       description: Allowlist — unknown keys return 400 `unknown_config_key`.
       properties:
+        passkeys: { $ref: '#/components/schemas/PasskeysConfig' }
         concurrent_session_limit:
           type: integer
           minimum: 0
@@ -3368,6 +3823,7 @@ components:
         Every key is always present; RealmConfig fields with no patch
         counterpart (`suspended_at`, `suspend_reason`) are NOT exposed.
       properties:
+        passkeys: { $ref: '#/components/schemas/PasskeysConfig' }
         concurrent_session_limit:
           type: integer
           description: |
@@ -5203,7 +5659,8 @@ paths:
             in X-User-Token.")
             | invalid_audience (id-token `aud` not registered;
             `provider_token` / `google`)
-            | invalid_credentials (bad password / OTP).
+            | invalid_credentials (bad password / OTP; for `grant_type=passkey`
+            EVERY assertion failure, so a probe learns nothing).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5230,6 +5687,30 @@ paths:
             succeeds against a different `tenant_id`.
             (A `realm_mismatch` 403 was previously documented here but
             is not emitted by this handler.)
+
+            `passkeys_disabled` is ADR-126 D8, `grant_type=passkey`: the realm's
+            `passkeys.enabled` is off. `passkey_sign_in_disabled` (ADR-126 D1.6,
+            `grant_type=passkey`): the realm's `password_login_enabled` is off, so
+            a passkey is a second factor only; checked at the head, before the
+            assertion, and not counted as a failed attempt.
+            `passkey_second_factor_only` (ADR-126 D1.7, `grant_type=passkey`):
+            the passkey verified, but its organization holds an `active` or
+            `suspended` domain grant; `tenant_id` rides in the error object and
+            no session is created (owner, 2026-11-29: refuse at login).
+            `passkey_wrong_org` (ADR-126 D1.7, `grant_type=passkey`): the passkey
+            verified, but the request's `tenant_id` is not the organization it
+            belongs to; no session is created, and the error object carries
+            only `code` and `message`, never the passkey's organization. Checked
+            before `passkey_second_factor_only`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `passkey_rp_id_unset` (ADR-126, `grant_type=passkey`): the realm has
+            no `passkeys.rp_id`, so passkeys are inert.
+            `passkey_origins_unset` (ADR-126 D2, Q-W3c-7; `grant_type=passkey`
+            only): the realm has an RP ID but accepts no origin under it.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5473,6 +5954,15 @@ paths:
         '403':
           description: |
             not_a_member | user_suspended | tenant_disabled |
+            passkey_second_factor_only (ADR-126 D1.7: the session was proven by a
+            PASSKEY and its organization is a domain-SSO org: it holds an
+            `active` or `suspended` domain grant; the passkey may answer its MFA
+            challenge but never opens it as a first factor; the error object
+            carries `tenant_id`; `GET /me` flags the membership
+            `passkey_second_factor_only`) |
+            passkey_sign_in_disabled (ADR-126 D1.6: the session was proven by a
+            PASSKEY and the realm's password sign-in has since been turned off;
+            sign in another way, the passkey still answers MFA) |
             no_permissions_in_org | login_confined_to_tenant (the session's login
             was proven through a tenant-scoped IdP row, or is a confined
             pre-release session, and the requested tenant is another one; no
@@ -5819,6 +6309,13 @@ paths:
         with `via: reset_link`, and the "your password changed" notice is
         sent (no link).
 
+        **Passkeys (ADR-126 D10, ruled O-7):** the revoked sessions include passkey
+        sessions, and every passkey registered from THIS membership through a
+        password sign-in is deleted (audited `passkey.admin_revoke`, `reason:
+        password_reset`; the person gets a `passkey_removed` notice). Passkeys
+        registered from another sign-in method, and every passkey of another
+        organization, are kept.
+
         **No session is minted.** Sign in next with `POST /auth/login`
         `grant_type=password`; every MFA and eligibility gate lives there.
       requestBody:
@@ -5999,7 +6496,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '403':
-          description: forbidden (unknown code; a request or subject this actor cannot act on, including a human `user:` subject, one outside the pinned tenant, or a tenant the actor does not own; byte-identical) | actor_required.
+          description: forbidden (unknown code; a request or subject this actor cannot act on, including a human `user:` subject, one outside the pinned tenant, or a tenant the actor does not own; byte-identical) | actor_required | passkey_second_factor_only (ADR-126 D1.4a/D1.7, self case — the approving session was proven by a PASSKEY and the named `tenant_id` is a domain-SSO org (an active or suspended domain grant; its own tenant-scoped identity provider alone does not count, ADR-126 O-5), where a passkey is a second factor only; the error object carries `tenant_id`; the request stays pending).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -6172,6 +6669,15 @@ paths:
         which confirms the new secret AND mints tokens in a single code entry.
         There is no separate `/auth/mfa/confirm` for self-enroll.
 
+        **A row that already holds recovery codes but no TOTP seed** (the person
+        signs in with a passkey; ADR-126 F4 rule 5) is not `already_enrolled`:
+        the answer carries the secret, QR and challenge but **no
+        `recovery_codes`** (the person already holds theirs, and they are left
+        untouched). The new secret is parked, not stored, until `POST
+        /auth/mfa/verify` confirms it with a code; the existing recovery codes
+        are kept. When the row also holds a passkey, a fresh MFA proof is
+        required first (`412 mfa_required` with a challenge).
+
         **Actor (R77, R84, R61).** This is a front door (`x-realmid-no-actor`)
         for FIRST LOGIN ONLY: the platform token alone passes only while the
         session is still in the "must enrol MFA" state from login, before any
@@ -6179,7 +6685,11 @@ paths:
         user is, as login-time `/auth/mfa/verify` does for its challenge token.
         After login, enrolment needs the user's token in `X-User-Token` even
         when a refresh token is in the body, else `403 actor_required`; "a
-        refresh token is in the body" alone is not the test (R84). The refresh token is never
+        refresh token is in the body" alone is not the test (R84). A present `X-User-Token`
+        is verified before it changes any of this: an invalid one is `401 x_user_token_invalid`,
+        never a way past the first-login check. A VERIFIED `X-User-Token` must also name the
+        SAME user as the refresh session (owner ruling 2026-12-01, Q-W3c-3): another person's
+        valid token is `401 x_user_token_invalid` and enrols nothing. The refresh token is never
         accepted as the `Authorization` bearer (R60): that answers
         `401 platform_bearer_required`.
       requestBody:
@@ -6219,15 +6729,14 @@ paths:
                     type: array
                     items: { type: string }
                     description: >-
-                      Generated and hash-stored, but NOT yet redeemable —
-                      there is no redemption endpoint today, so a lost
-                      authenticator is currently an unrecoverable lockout.
-                      Do not present these to users as a recovery mechanism
-                      until the redeem path ships.
+                      One-time recovery codes, shown once; a lost
+                      authenticator is recovered by redeeming one (ADR-126
+                      F4). ABSENT when the row already holds codes (a
+                      codes-only row written by a passkey keeps its codes).
                   mfa_challenge_token: { type: string }
                   tenant_id: { type: string }
         '401':
-          description: refresh_invalid — refresh token missing, expired, or revoked
+          description: refresh_invalid — refresh token missing, expired, or revoked | x_user_token_invalid — the X-User-Token does not verify or names a different user than the refresh session
         '403':
           description: not_a_member / user_suspended / login_confined_to_tenant (ADR-099 AF-099.6)
         '409':
@@ -6341,9 +6850,47 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/MFAVerifyResponse' }
+        '400':
+          description: |
+            `passkey_ceremony_invalid` (ADR-126, `method=passkey`): the
+            `ceremony_id` is missing, expired, already used or was begun for another
+            challenge. `passkey_verification_failed` (ADR-126, `method=passkey` on
+            an ENROL-scoped challenge only): the registration response does not
+            verify (bad attestation object, origin or relying-party mismatch,
+            user verification missing), exactly as on
+            `POST /auth/passkeys/register/finish`. It is NOT counted as an MFA
+            miss: no factor exists yet to guess, and each retry needs a new
+            rate-limited ceremony. `unknown_mfa_method` for a method name this route does not
+            accept (`webauthn` included).
+        '409':
+          description: |
+            `passkey_rp_id_unset` (ADR-126): the realm has no `passkeys.rp_id`.
+            `passkey_origins_unset` (ADR-126 D2, Q-W3c-7; `method=passkey`
+            only): the realm has an RP ID but accepts no origin under it.
+            On an enrol-scoped challenge (`method=passkey`) the verify registers
+            the passkey, so the registration errors of
+            `POST /auth/passkeys/register/finish` also apply
+            (`passkey_already_registered`, and the `422`/`503` attestation codes).
+            `passkey_needs_fresh_sign_in` (ADR-126 D1.5, enrol-scoped challenge
+            only): the verify re-checks the seed on the challenged row exactly as
+            register/finish does; when the seed is no longer active there (it was
+            delinked, rejected or revoked since enroll/passkey/begin), nothing is
+            stored, MFA is not confirmed and no recovery codes are issued. The
+            remedy is to sign in again with a method that still holds.
         '401':
           description: |
-            Invalid challenge token or code. A `method=otp` code for a user to whom OTP MFA does
+            Invalid challenge token or code. A failed passkey ASSERTION
+            (`method=passkey` on a login-time or step-up challenge) is a wrong
+            code: the same `401` and the same miss counters. A bad registration
+            response on an enrol-scoped challenge is the `400` above, not this.
+            On an ENROL-scoped `method=passkey` verify whose session was revoked
+            (for example ended by a delink since `enroll/passkey/begin`), the
+            answer is `401 "invalid challenge token"` (the route's existing
+            answer for a revoked session), NOT counted as an MFA miss, and no
+            passkey is stored: the uncached session re-check runs under the
+            anchor-row lock and before the passkey is stored (ADR-126 OQ-j,
+            ruled 2026-11-30; P1a). Only a wrong code (`"invalid code"`) counts
+            toward the miss counters and `429`. A `method=otp` code for a user to whom OTP MFA does
             not apply (`otp` not in the offered method set) answers here as a wrong code
             (design.md § MFA, MFA-G1); so does any `method=otp` code on an enrolment-scoped
             challenge (MFA-G2). A TOTP code on an enrolment challenge is still the ADR-061
@@ -6351,7 +6898,8 @@ paths:
         '403':
           description: |
             `login_confined_to_tenant` — the challenge's session is confined to another tenant
-            (ADR-099 AF-099.6); no token is issued.
+            (ADR-099 AF-099.6); no token is issued. `passkeys_disabled` (ADR-126
+            D8, `method=passkey`): the realm's passkeys switch is off.
         '429':
           description: |
             `mfa_too_many_fails` — either the per-session counter (5 misses on this session and
@@ -6391,6 +6939,17 @@ paths:
         login drives ADR-061 enrollment (regenerating the code set). Rate-limited
         on the same counter as TOTP. Closes review gap I-02 (recovery codes were
         generated but redeemed nothing).
+
+        **Passkeys (ADR-126 D4, ruled O-8; NOT BUILT).** Clearing the
+        enrollment also DELETES every passkey registered from the challenged
+        membership (orphaned ones included), audited `passkey.admin_revoke` with
+        `reason=recovery_redeem` and noticed `passkey_removed`. The person's
+        passkeys in other organizations are untouched (ADR-126 O-7). A redeem
+        means the membership's factors are presumed lost, and a passkey left on
+        it would keep the next sign-in asking for it with no codes left. The
+        person registers a new passkey after signing in. The deletion runs
+        AFTER this redeem's own mint, so a redeem made from a passkey session
+        still succeeds; that session's later mints then fail closed.
 
         **R51 (spec 0.65.0): follows `/auth/mfa/verify` exactly (R44).** The
         success answer carries a refresh token and NO access token, on any
@@ -6443,11 +7002,501 @@ paths:
         codes remain. One TOTP enrollment per user today, so the array has 0 or 1
         entries; the shape is forward-compatible with multiple factors. A read —
         NOT MFA-gated. Access-token authed.
+
+        ADR-126: the array also carries one `type: passkey` entry per registered
+        passkey, shaped as `Passkey` (an `orphaned` one is listed with
+        `state: orphaned`). A passkey entry has no `confirmed` flag: it exists
+        only once registered. The TOTP entry keeps its shape, so the array is a
+        list of either shape, told apart by `type`.
       responses:
         '200':
           description: |
-            OK — { authenticators: [{ type, confirmed, created_at, confirmed_at }],
-            backup_codes_remaining }
+            OK — { authenticators: [{ type: totp, confirmed, created_at, confirmed_at }
+            | Passkey], backup_codes_remaining }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authenticators:
+                    type: array
+                    items:
+                      oneOf:
+                        - type: object
+                          required: [type]
+                          properties:
+                            type: { type: string, enum: [totp] }
+                            confirmed: { type: boolean }
+                            created_at:
+                              type: integer
+                              format: int64
+                              description: Unix seconds (the code sends `CreatedAt.Unix()`, `mfa_self.go` `authenticatorDTO`). Not RFC 3339; documented as date-time before 0.71.0, which never matched the wire.
+                            confirmed_at:
+                              type: integer
+                              format: int64
+                              description: Unix seconds; ABSENT while the enrollment is unconfirmed (`omitempty`).
+                        - $ref: '#/components/schemas/Passkey'
+                  backup_codes_remaining: { type: integer }
+
+  /auth/passkeys/register/begin:
+    post:
+      tags: [Auth]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+      x-realmid-human-only: true
+      summary: Begin registering a passkey for the signed-in person
+      description: |
+        ADR-126 D3. Returns WebAuthn creation options (resident key and user
+        verification required) and a one-shot `ceremony_id`. Access-token authed,
+        own account only; the body is `{}`. The WebAuthn user handle is the
+        anchor membership's id, never personal data.
+
+        **Label (owner, 2026-11-29; ADR-126 D3).** The creation options'
+        `user.name` and `user.displayName` are both `<identifier> · <org name>`,
+        for example `sam@x.com · Acme` (a space, U+00B7 MIDDLE DOT, a space):
+        the membership's primary identifier and its organization's name, so a
+        person in several organizations can tell their passkeys apart in the
+        browser's list. The label is written to the device at registration and
+        is not refreshed when the organization is renamed.
+
+        **Freshness (ADR-126 F2).** A person who already has MFA (a confirmed TOTP,
+        an OTP MFA method, or a usable passkey) must show a fresh MFA proof: otherwise the ADR-096
+        `412 mfa_required` step-up envelope (operation `passkey.register`). A
+        person with NO MFA must have signed in within the last 5 minutes, else
+        `409 passkey_needs_fresh_sign_in`: the remedy is to sign in again, not to
+        enrol. "Has MFA" counts a confirmed TOTP, a usable passkey, OR an OTP MFA
+        method on the row (`computeMFAMethods`). The 5 minutes are measured only
+        on a session created by an INTERACTIVE sign-in: a device session (ADR-122)
+        and a session that is not a person's own sign-in (a key or token-exchange
+        session) cannot register one at all, however new.
+
+        **Not refused where a passkey cannot sign in on its own** (the realm's
+        password sign-in is off, or the organization is a domain-SSO org): it is
+        still a second factor there, and the finish answer carries
+        `sign_in: false` (ADR-126 D1.5). The passkey belongs to the membership
+        the access token names only (ADR-126 O-4).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200':
+          description: OK — creation options and the ceremony id
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyCeremony' }
+        '403':
+          description: |
+            `passkeys_disabled` (the realm's switch is off) |
+            `passkey_not_for_service_accounts` (a `kind=service` row).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `passkey_rp_id_unset` (the realm has no `passkeys.rp_id`) |
+            `passkey_origins_unset` (ADR-126 D2, Q-W3c-7: the realm has an RP ID but
+            no enabled web identity provider's `allowed_origins` entry under it, so no
+            ceremony can run; the realm owner adds the origin first) |
+            `passkey_needs_fresh_sign_in` (F2: no MFA and the sign-in is older than
+            5 minutes, or the session is not a person's interactive sign-in: a
+            device session, a key or token-exchange session).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '412':
+          description: mfa_required — a fresh MFA proof is needed first (ADR-126 F2, ADR-096); the body carries `mfa_challenge_token`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PreconditionMFA' }
+
+  /auth/passkeys/register/finish:
+    post:
+      tags: [Auth]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+      x-realmid-human-only: true
+      summary: Finish registering a passkey
+      description: |
+        ADR-126 D3. Verifies the browser's attestation against the ceremony begun
+        at `register/begin` and stores the passkey under the membership the
+        access token names (its anchor), recording the registering session's
+        ONE proof tuple as provenance (from a passkey session: the parent
+        passkey's anchor and tuple). **The passkey belongs to that ONE
+        membership** (ADR-126 O-4): it never signs anyone into another
+        organization; a person in several organizations registers one passkey
+        in each. It keeps working when the sign-in method it was registered
+        from is switched off. It signs its person in on its own only while the
+        realm's password sign-in is on and its organization is not a
+        domain-SSO org; otherwise it is a second factor only (the answer's
+        `sign_in`). Suspending or deleting the membership ends the passkey.
+        Finish re-checks that the registering sign-in's identity was not
+        delinked from the membership since `begin` (the seed must still be a
+        live binding there, ADR-126 D1.5); if it was, the answer is
+        `409 passkey_needs_fresh_sign_in`. Finish also takes a row lock on the
+        anchor `users` row (the same one a delink takes) and re-checks the
+        registering SESSION against the store, uncached (P1a); a session a
+        delink has ended gets the plain `401` any revoked session gets (OQ-c)
+        and nothing is stored.
+
+        When this passkey becomes the membership's FIRST second factor, the
+        answer also carries `recovery_codes`, shown once (ADR-126 F4), and, when
+        the request set `email_recovery_codes: true`, `recovery_codes_emailed`.
+        Audited `passkey.register`; the person gets a `passkey_added` notice.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeyRegisterFinishRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Passkey' }
+        '400':
+          description: |
+            `passkey_ceremony_invalid` (missing, expired, consumed or mismatched
+            ceremony) | `passkey_verification_failed` (bad attestation object,
+            origin or relying-party mismatch, user verification missing).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          description: |
+            The registering session was revoked (for example ended by a delink
+            since `begin`): the plain `401` any revoked session gets
+            (`x_user_token_invalid` in BFF mode). Nothing is stored (ADR-126
+            P1a, OQ-c).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: |
+            `passkeys_disabled` | `passkey_not_for_service_accounts`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `passkey_rp_id_unset` | `passkey_origins_unset` (ADR-126 D2, Q-W3c-7:
+            the realm has an RP ID but accepts no origin under it) |
+            `passkey_already_registered` (this
+            credential is already registered in the realm) |
+            `passkey_needs_fresh_sign_in` (the registering sign-in's method is no
+            longer active on the access-token row; sign in again).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: |
+            `passkey_attestation_required` (realm attestation is `required` and the
+            attestation is none, self, or does not verify) |
+            `passkey_authenticator_not_allowed` (the AAGUID is outside the realm's
+            `aaguid_allow_list`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`passkey_metadata_unavailable` — attestation is `required` and no FIDO metadata copy is loaded (fails closed).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/passkeys/login/begin:
+    post:
+      tags: [Auth]
+      x-realmid-no-actor: true
+      security:
+        - BearerPlatformToken: []
+      parameters:
+        - $ref: '#/components/parameters/XUserTokenOptional'
+      summary: Begin a passkey sign-in
+      description: |
+        ADR-126 D3. Returns WebAuthn request options with an EMPTY
+        `allowCredentials` (a discoverable-credential ceremony; conditional UI is
+        allowed) and a one-shot `ceremony_id`. Complete it with
+        `POST /auth/login` `grant_type: passkey`. Inbound bearer: the platform
+        token, as for `/auth/login`. The answer reveals nothing about any person.
+        Rate-limited per IP by the public-auth limiter, like `/auth/login`
+        (ADR-126 D3): the ceremony is Redis state created before anyone is known.
+        Refused, before any ceremony is written, in this order:
+        `403 passkeys_disabled`, `409 passkey_rp_id_unset`, then
+        `403 passkey_sign_in_disabled` when the realm's `password_login_enabled`
+        is off (a passkey is then a second factor only, ADR-126 D1.6; discovery
+        says so in `passkey.sign_in`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                tenant_id:
+                  type: string
+                  format: uuid
+                  description: >-
+                    Optional. The org the sign-in page is pinned to. Not a hint on this
+                    lane: at `POST /auth/login` a passkey anchored in another org is
+                    refused with `403 passkey_wrong_org` (ADR-126 D1.7). The login
+                    body's `tenant_id` is binding (ADR-126 P10, ruled 2026-11-30): a
+                    value here that differs from the login body's is `400
+                    passkey_ceremony_invalid` at `POST /auth/login`.
+      responses:
+        '200':
+          description: OK — request options and the ceremony id
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyCeremony' }
+        '401':
+          description: unauthorized (missing or invalid platform token) | platform_bearer_required
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: '`passkeys_disabled` | `passkey_sign_in_disabled` (the realm''s password sign-in is off; ADR-126 D1.6)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `passkey_rp_id_unset` |
+            `passkey_origins_unset` (ADR-126 D2, Q-W3c-7: the realm has an RP ID but
+            accepts no origin under it; checked before `passkey_sign_in_disabled`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: too many requests from this address (the public-auth rate limiter)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/passkeys/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Auth]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+      x-realmid-human-only: true
+      summary: Rename one of the caller's passkeys
+      description: |
+        ADR-126 D3. Access-token authed, own passkey only. "Own" (ADR-126 D1.9)
+        means the passkey was registered from the membership the access token
+        names; a person manages each organization's passkeys from that
+        organization. Orphaned and unusable passkeys count. A passkey that is not the caller's answers `404
+        passkey_not_found`, never `403`. Audited `passkey.rename`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeyRenameRequest' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Passkey' }
+        '404':
+          description: passkey_not_found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      tags: [Auth]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+      x-realmid-human-only: true
+      summary: Delete one of the caller's passkeys
+      description: |
+        ADR-126 D4. **Gated on a FRESH MFA proof** (registered `RequireFresh`, the
+        ADR-096 step-up): a token without a recent `mfa_at` gets the `412
+        mfa_required` envelope. Deleting the person's LAST MFA factor where MFA
+        is required for them (realm `enforced`, or the organization's
+        `required_for_all`) is `409 last_mfa_factor`. Audited `passkey.delete`;
+        the person gets a `passkey_removed` notice.
+
+        **An UNUSABLE passkey** (orphaned, the realm switch off, or the
+        membership suspended; ADR-126 D4) cannot answer the step-up, so
+        when the person has no OTHER usable MFA factor (TOTP, an OTP MFA method,
+        another usable passkey) the delete uses the F2 recent-sign-in rule
+        instead: a sign-in within the last 5 minutes, else
+        `409 passkey_needs_fresh_sign_in`. It never hands that person a `412`
+        they could only answer by enrolling TOTP.
+      responses:
+        '200':
+          description: 'OK — { status: ok }'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [ok] }
+        '404':
+          description: passkey_not_found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: last_mfa_factor — it is the last MFA factor and MFA is required for this person | passkey_needs_fresh_sign_in — an unusable passkey, no other usable factor, and the sign-in is older than 5 minutes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '412':
+          description: mfa_required — a fresh MFA proof is needed first (ADR-096).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PreconditionMFA' }
+
+  /auth/mfa/passkey/begin:
+    post:
+      tags: [Auth]
+      x-realmid-no-actor: true
+      security:
+        - BearerPlatformToken: []
+      parameters:
+        - $ref: '#/components/parameters/XUserTokenOptional'
+      summary: Begin answering an MFA challenge with a passkey
+      description: |
+        ADR-126 D3/D4. The MFA challenge token in the body is the credential (a
+        front door like `POST /auth/mfa/verify`, so it takes no actor). Returns
+        request options whose `allowCredentials` are the usable passkeys
+        registered from the challenged membership (ADR-126 D1.3, second-factor
+        use: a passkey answers MFA even where the method it was registered from
+        is switched off, where the realm's password sign-in is off, and in a
+        domain-SSO organization), and a one-shot `ceremony_id` bound to that
+        challenge. Finish with `POST /auth/mfa/verify` `method: passkey`. Offered
+        only when the challenge's `methods[]` lists `passkey`; a passkey never
+        makes a challenge happen (ADR-126 D4, ruled O-6).
+        Rate-limited per IP by the public-auth limiter.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mfa_challenge_token]
+              properties:
+                mfa_challenge_token: { type: string }
+      responses:
+        '200':
+          description: OK — request options and the ceremony id
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyCeremony' }
+        '401':
+          description: Invalid or expired challenge token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: '`passkeys_disabled` | `passkey_not_for_service_accounts`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`passkey_rp_id_unset` | `passkey_origins_unset` (ADR-126 D2, Q-W3c-7: the realm has an RP ID but accepts no origin under it) | `passkey_not_offered` (the challenged row has no usable passkey, so none can answer; owner ruling 2026-12-01, Q-W3c-2; the challenge''s `methods[]` would not have listed `passkey`)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: too many requests from this address (the public-auth rate limiter, ADR-126 D3)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /auth/mfa/enroll/passkey/begin:
+    post:
+      tags: [Auth]
+      x-realmid-no-actor: true
+      security:
+        - BearerPlatformToken: []
+      parameters:
+        - $ref: '#/components/parameters/XUserTokenOptional'
+      x-realmid-human-only: true
+      summary: Begin enrolling a passkey as the first MFA factor (refresh-authed)
+      description: |
+        ADR-126 D4, the passkey counterpart of `POST /auth/mfa/enroll` (same
+        refresh-authed front door, ADR-061, with the same actor rule: the
+        platform token alone passes only in the first-login "must enrol" state).
+        Returns WebAuthn creation options, a `ceremony_id` and an ENROLL-scoped
+        `mfa_challenge_token`. The client finishes at `POST /auth/mfa/verify` with
+        `method: passkey`, whose `credential` is the registration response: that
+        one call registers the passkey AND confirms MFA, and the first-factor
+        passkey's `recovery_codes` ride on its `MFAVerifyResponse` (ADR-126 F4).
+        The F2 freshness rule of `POST /auth/passkeys/register/begin` applies.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id]
+              properties:
+                refresh_token:
+                  type: string
+                  description: |
+                    The user's refresh token, in the BODY (R60, R77), as for
+                    `POST /auth/mfa/enroll`.
+                tenant_id:
+                  type: string
+                  description: |
+                    REQUIRED (owner ruling 2026-12-01, Q-W3c-1): the organization whose
+                    membership enrols the passkey. The server never infers it from the
+                    session's memberships; a body without it is `400 missing_tenant_id`.
+      responses:
+        '200':
+          description: OK — creation options, the ceremony id and an enroll-scoped challenge token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyCeremony' }
+        '400':
+          description: '`missing_tenant_id` — the body carries no `tenant_id` (required, never inferred)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          description: '`refresh_invalid` (invalid refresh token) | `x_user_token_invalid` (the `X-User-Token` does not verify, or names a different person than the refresh session''s user: the users must MATCH, and a mismatch never skips the first-login check, Q-W3c-3)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: '`passkeys_disabled` | `passkey_not_for_service_accounts` | `actor_required`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: '`passkey_rp_id_unset` | `passkey_origins_unset` (ADR-126 D2, Q-W3c-7: the realm has an RP ID but accepts no origin under it) | `passkey_needs_fresh_sign_in` (F2: no MFA and the sign-in is older than 5 minutes, or the session is not a person''s interactive sign-in, e.g. a device session)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '412':
+          description: mfa_required — the person already has MFA (a confirmed TOTP, an OTP MFA method or a usable passkey), so F2 needs a fresh MFA proof first (ADR-126 F2, ADR-096 operation `passkey.register`); the body carries `mfa_challenge_token`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PreconditionMFA' }
+        '429':
+          description: too many requests from this address (the public-auth rate limiter, ADR-126 D3)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /auth/mfa/recovery/regenerate:
     post:
@@ -6950,8 +7999,21 @@ paths:
       responses:
         '200':
           description: "OK — status=ok, revoked=<count>"
+        '403':
+          description: >-
+            forbidden: the caller lacks `sessions:revoke`, or the target is the
+            organisation owner and the caller is not the owner (an admin cannot
+            do anything on the owner's access; ADR-116, ADR-126 D10). The same
+            403 applies when the target identity holds a row in ANOTHER org of
+            the realm that it owns (the sweep ends its sessions in every org),
+            unless the caller is that identity.
+        '503':
+          description: >-
+            The owner check could not be completed (a store read failed or the
+            database was unreachable); nothing was revoked. A store error that
+            is not reported as unreachable answers 500.
         '404':
-          description: user not found (or not in this tenant)
+          description: user not found (or not in this tenant); a malformed `uid` is also 404
 
   /platforms/{id}/sessions/revoke-all:
     post:
@@ -7656,6 +8718,12 @@ paths:
         Key-derived tokens carry `amr: ["api_key"]` with **no** `mfa` entry, so a
         key can never satisfy a step-up gate downstream.
 
+        **Minted from a passkey session (ADR-126 D1.4a):** the key is always
+        confined to the holder's own organization, never realm-wide, because a
+        realm-wide key reaches other organizations through every sign-in method
+        on the holder's row, which is wider than the passkey. Mint it from an
+        ordinary sign-in to get a realm-wide key.
+
         **BREAKING — new in ADR-097 §E: minting is BFF-only.** This route now
         requires a **platform bearer** in `Authorization`, carrying the acting
         user's access JWT in `X-User-Token` — the same ADR-050 shape the rest of
@@ -8239,6 +9307,17 @@ paths:
             (and is audited with the exact counts). Any other value is no
             confirmation. It never escapes a `503` or any other refusal.
           schema: { type: string, enum: ['true'] }
+        - in: query
+          name: confirm_orphans
+          required: false
+          description: >
+            ADR-126 D6. A non-negative integer N. Proceeds past
+            `409 passkey_rp_id_orphans` when N equals the number of active passkeys
+            the old `passkeys.rp_id` would orphan, counted under the realm lock
+            (audited with the count). A query parameter, never a header. A stale N
+            re-answers the 409 with the current count. No effect on a body that
+            does not change a non-empty `rp_id`.
+          schema: { type: integer, minimum: 0 }
       requestBody:
         required: true
         content:
@@ -8270,7 +9349,9 @@ paths:
             empty `contacts.unique_kinds` while password sign-in is off) |
             acknowledgement_required (ADR-123 D3: the body sets
             `email_otp_login_enabled: true` without `acknowledge_mailbox_risk: true`;
-            nothing in the PATCH is written)
+            nothing in the PATCH is written) | passkey_rp_id_not_proven (ADR-126
+            D2: `passkeys.rp_id` is not one of
+            `GET /platforms/{id}/passkeys/rp-id-candidates`)
         '403':
           description: |
             forbidden — the caller lacks `platform:config` (and is not RealmID
@@ -8289,6 +9370,15 @@ paths:
             before turning it on (R14; enforced at the BFF, not here).
         '409':
           description: |
+            passkey_rp_id_orphans (ADR-126 D6: the body changes a non-empty
+            `passkeys.rp_id` while N passkeys are registered under it; the error
+            object carries `orphan_count: N` as a sibling of `code`; escaped by
+            `?confirm_orphans=N` where N equals the count taken under the realm
+            lock, and a stale N re-answers this 409 with the new count) |
+            passkey_origins_unset (ADR-126 D2, Q-W3c-10: the body turns passkeys
+            on, or sets or changes `passkeys.rp_id`, while no enabled web
+            identity provider of the realm has an `allowed_origins` entry under
+            the resulting RP ID) |
             email_otp_requires_identifying_email (ADR-123 D8, owner 2026-11-04
             R12: the result would have `email_otp_login_enabled` on
             while `email` is not in `contacts.unique_kinds`) |
@@ -8315,6 +9405,226 @@ paths:
             refused whatever `confirm_lockout` says) | store_unavailable (ADR-123
             owner check or ADR-124 count could not be taken; nothing written; NOT
             BUILT)
+
+  /platforms/{id}/passkeys/rp-id-candidates:
+    get:
+      tags: [Platform Admin]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      summary: List the relying-party ids the realm may choose for passkeys
+      description: |
+        ADR-126 D2. The values `passkeys.rp_id` may take, each with its `source`:
+        a proven host mapped to this realm, `<slug>` under the hosted apex, or the
+        hosted apex itself (only for a realm that already holds it). Any other
+        value is `400 passkey_rp_id_not_proven` on `PATCH /platforms/{id}/config`.
+        An organization's domain grant is NOT a candidate: a relying party is per
+        realm. Authz mirrors `GET /platforms/{id}/config`: the platform owner, or a
+        realm role granting `platform:config`.
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RPIDCandidates' }
+        '403':
+          description: forbidden — missing permission `platform:config`
+        '404':
+          description: realm_not_found
+
+  /platforms/{id}/passkeys/authenticator-models:
+    get:
+      tags: [Platform Admin]
+      x-realmid-human-only: true
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      summary: List the authenticator models the issuer can name (for the approved-authenticators picker)
+      description: |
+        ADR-126 D5 (owner, UX Q7, 2026-11-29). The AAGUID and name of every
+        authenticator model in the issuer's built-in, version-pinned list,
+        sorted by name, so a console can offer "YubiKey 5 Series" instead of a
+        UUID when it edits `passkeys.aaguid_allow_list`. Read-only; no network
+        fetch at request time; the same list names `Passkey.authenticator_name`.
+        Not filtered by the realm's settings and not proof that a model will
+        pass attestation: under `attestation: required` the live FIDO metadata
+        check still decides at registration (`422`). A model the list does not
+        name can still be allowed by its raw AAGUID. Authz mirrors
+        `GET /platforms/{id}/passkeys/rp-id-candidates`: the platform owner, or
+        a realm role granting `platform:config`.
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthenticatorModelsResponse' }
+        '401':
+          description: unauthorized
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: forbidden — missing permission `platform:config`, or not a human caller
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: realm_not_found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /platforms/{id}/passkeys/related-origins:
+    get:
+      tags: [Platform Admin]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      summary: Read the realm's related origins for passkeys
+      description: |
+        ADR-126 D7. Read-only. Returns the saved related origins, each with its
+        status (`pending`, `served`, `not_served`) and last check, plus
+        `well_known_json`, the exact document to host at
+        `https://<rp_id>/.well-known/webauthn`, so the console can show the list
+        and the file without writing anything. `200` with an empty `origins`
+        list when none is saved. When the realm has no `passkeys.rp_id` the read
+        is still `200` (never `409`), with `origins: []` and `well_known_json`
+        absent, because there is no `https://<rp_id>/` to host the file at; the
+        console asks the owner to set a passkey domain first. Same authz as the
+        PUT (the platform owner, or a realm role granting `platform:config`).
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RelatedOriginsResponse' }
+        '403':
+          description: forbidden — missing permission `platform:config`
+        '404':
+          description: realm_not_found
+    put:
+      tags: [Platform Admin]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      summary: Replace the realm's related origins for passkeys
+      description: |
+        ADR-126 D7 (WebAuthn Related Origin Requests). REPLACES the list; each new
+        entry starts `pending`. An origin must be `https://`, and its host must
+        EQUAL one of the realm's candidate hosts: a proven host mapped to this
+        realm, or `<slug>` under the hosted apex (see `rp-id-candidates`). A
+        subdomain of a candidate is NOT accepted: `https://app.example.com`
+        passes only when `app.example.com` itself is a proven mapping, not when
+        only `example.com` is. The host must also not be the RP ID or a
+        subdomain of it, because those origins already work under the RP ID
+        without a bridge (list them in the identity provider's
+        `allowed_origins`). At most 5 distinct registrable labels are allowed
+        (the browser cap). Otherwise `400 passkey_related_origin_not_proven`.
+        The response carries `well_known_json`, the exact document the partner
+        hosts at `https://<rp_id>/.well-known/webauthn`. Only a `served` origin is
+        accepted by a ceremony (`POST .../check` flips it). Browser support is
+        partial: a client reads
+        `PublicKeyCredential.getClientCapabilities().relatedOrigins` before
+        offering passkeys on a related origin. Authz mirrors
+        `PATCH /platforms/{id}/config` (owner, or `platform:config`).
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [origins]
+              properties:
+                origins:
+                  type: array
+                  items: { type: string, example: 'https://app.example.com' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RelatedOriginsResponse' }
+        '400':
+          description: |
+            `passkey_related_origin_not_proven` — an origin is not `https://`, its
+            host does not equal a candidate host, it is the RP ID or under it, or
+            it would exceed 5 registrable labels (the message names which).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: forbidden — missing permission `platform:config`
+        '404':
+          description: realm_not_found
+        '409':
+          description: '`passkey_rp_id_unset` — the realm has no `passkeys.rp_id` to bridge to.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /platforms/{id}/passkeys/related-origins/check:
+    post:
+      tags: [Platform Admin]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      summary: Check which related origins the RP ID's site actually serves
+      description: |
+        ADR-126 D7. Fetches `https://<rp_id>/.well-known/webauthn` through the
+        SSRF-guarded fetcher (blocked addresses, no redirects, 64 KiB cap) and
+        marks each listed origin `served` and each unlisted one `not_served` with
+        a `failure`. A daily sweep repeats it. Audited
+        `passkey.related_origin.check`. The body is `{}`. Same authz as the PUT.
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RelatedOriginsResponse' }
+        '403':
+          description: forbidden — missing permission `platform:config`
+        '404':
+          description: realm_not_found
+        '409':
+          description: '`passkey_rp_id_unset`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /platforms/{id}/messaging/{channel}:
     parameters:
@@ -10396,7 +11706,11 @@ paths:
             (only when the patch sets `enabled=true`; same rules as the
             create, ADR-117) | last_browser_sign_in (ADR-124 D1: the
             patch sets `enabled=false` or changes `app_id` on a realm-level web
-            row and the realm would be left with no browser sign-in method)
+            row and the realm would be left with no browser sign-in method) |
+            passkey_origins_unset (ADR-126 D2, Q-W3c-10: the realm has
+            passkeys on and the patch's `allowed_origins` or `enabled=false`
+            would leave it with no enabled web origin under its RP ID; turn
+            passkeys off first)
     delete:
       tags: [Platform Admin]
       security:
@@ -10418,7 +11732,10 @@ paths:
             last_browser_sign_in (ADR-124 D1) — this is the realm's last
             enabled REALM-level web identity provider and the realm has no other
             browser sign-in method (password; phone codes with an operational
-            channel; emailed codes). Tenant-owned rows do not count.
+            channel; emailed codes). Tenant-owned rows do not count. |
+            passkey_origins_unset (ADR-126 D2, Q-W3c-10: the realm has
+            passkeys on and this row carries its last accepted origin under the
+            RP ID; turn passkeys off first)
         '503':
           description: store_unavailable — the ADR-124 count could not be taken; nothing was removed.
 
@@ -11043,17 +12360,31 @@ paths:
       summary: Patch a user's contact identifiers (email/phone)
       description: |
         ADR-042 P2 admin contact-patch flow (`gPatchUserContact`). Gated
-        on `users:manage` (ADR-074). For each supplied non-empty value
-        the handler soft-releases the user's currently-active contact of
-        that kind, revokes its pending `contact_verifications`,
-        supersedes any pending contact-drift review, inserts the new
-        `user_contacts` row (unverified, `added_by=admin_entry`, with a
-        30-day `slot_recycled_until` so a first IdP login on the slot
-        triggers the owner-approval gate), rebuilds the user's contacts
-        snapshot, and emits `user.contact_changed`. The four steps are
-        idempotent but NOT wrapped in one transaction (hardening tracked
-        separately). At least one of `email` / `phone` is required; a
-        value equal to the current active contact is a no-op.
+        on `users:manage` (ADR-074). Everything below runs in ONE
+        transaction (ADR-080 Part 5) that first locks the realm row and
+        then the user row (a row lock), so a failure rolls the whole
+        rebind back. For each supplied value, by kind:
+        - the old contact is PROVEN (`verified_at` set) and a replacement
+          is supplied: the old contact is SUPERSEDED, not released. The
+          new `user_contacts` row is inserted alongside it, pointing at
+          it, and the swap settles when the new address is proven; the
+          old contact and its `contact_verifications` are not released
+          or revoked by this call (an admin's assertion never displaces
+          a proof);
+        - the old contact is UNVERIFIED, or the value is empty (a sever,
+          which applies to EVERY active contact of the kind): the old
+          contact is soft-released, its `contact_verifications` are
+          revoked, and any pending contact-drift review on it is
+          superseded.
+        A non-empty value inserts the new row unverified
+        (`added_by=admin_entry`, or `parent_break_glass` for the direct
+        parent), with a 30-day `slot_recycled_until` so a first IdP
+        login on the slot triggers the owner-approval gate. The same
+        transaction writes the per-kind `user.contact_changed` audit row
+        and rebuilds the contacts snapshot; the notifications below are
+        sent after the commit. At least one of `email` / `phone` is
+        required; a value equal to the current active contact is a
+        no-op.
 
         This IS the ADR-077 §5 identity-rebind seam. Authz is `users:manage`
         (same-tenant) **or the direct parent** (break-glass, G-014 gate,
@@ -11070,6 +12401,42 @@ paths:
         notified, and the old address is never told the offer moved. To
         correct a typo'd invite address: `DELETE /tenants/{id}/invitations/{uid}`
         (which releases every contact) and invite the corrected address.
+
+        **Optional `reason` (ADR-126 D10, owner ruling O-9 of 2026-11-29,
+        refined by round 3 P2, P3, P4, P6, P11, ruled 2026-11-30).** Absent:
+        passkeys and sessions are KEPT (most edits are typos), exactly as
+        before. `"not_this_person"` (for example, the invitation went to the
+        wrong person and a stranger accepted it): the edit also deletes EVERY
+        passkey anchored at `{uid}`, ALWAYS deletes the row's password
+        (`user_credentials`), and ends every session anchored at `{uid}`,
+        whatever contact path the edit takes. No time cut: in the wrong-person
+        case nobody legitimate ever held the row. **Provider bindings (ADR-126
+        OQ-i, ruled 2026-11-30):** with the reason, the edit ALSO revokes every
+        live PROVIDER binding (approved or pending; a `password`/`otp` tuple
+        is never DISOWNED, since the password deletion covers it, though the
+        non-supersede path's existing whole-contact revoke still revokes it;
+        never a REJECTED row, which is not
+        a binding, OQ-k) on the contacts it replaces, and records each
+        `(method, provider_uid)` as disowned (P13), in the same transaction as
+        the passkey, password and session deletion. This holds on the
+        SUPERSEDE path too (a proven old address with a replacement), where
+        the rule "an admin's assertion never displaces a proof" is waived
+        under this reason only, because the reason is the admin's statement
+        that the prover is not the member. Example: a stranger accepted a
+        mistyped invitation with Google; the reasoned edit revokes that Google
+        binding, so the stranger's next Google sign-in is refused. Without the
+        reason the supersede rule is unchanged and no binding is revoked. The
+        edit takes no `method`: every provider binding on the replaced
+        contacts is disowned, and each is listed in `disowned`. Gate:
+        `users:manage` in `{id}`, HUMAN CALLERS ONLY (ADR-126 RQ-A ruled A,
+        2026-11-30; R55): a key session, a `users:manage` service key
+        included, is refused `403 not_available_to_api_keys` on every PATCH,
+        with or without `reason`. The direct-parent break-glass caller
+        may NOT send the reason: `403 forbidden` (P6). Any other value is
+        `400 invalid_reason`. Not breaking: a caller that sends no reason
+        keeps today's behaviour. Audited `passkey.admin_revoke`
+        (`reason=address_not_this_person`); the person gets a
+        `passkey_removed` notice when a passkey was deleted.
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: path
@@ -11090,22 +12457,70 @@ paths:
               properties:
                 email: { type: string }
                 phone: { type: string }
+                reason:
+                  type: string
+                  enum: [not_this_person]
+                  description: |
+                    Optional (ADR-126 D10). Absent keeps passkeys and sessions;
+                    `not_this_person` deletes every passkey anchored at the row
+                    and its password, ends every session anchored at the
+                    row, and revokes and disowns every live provider binding
+                    on the replaced contacts, supersede path included (P2 (C),
+                    P3, P11, OQ-i), and revokes every user API key the row
+                    holds, in the same transaction (Q-W3c-5). Refused
+                    (`403 forbidden`) from the direct-parent break-glass caller (P6).
       responses:
         '200':
-          description: OK — the updated user
+          description: >-
+            OK — the updated user, plus `passkeys_revoked` and
+            `sessions_revoked` (counts; ADR-126 D10, P2) and `disowned` (an
+            ARRAY of `{method, provider_uid}`; ADR-126 OQ-i). All three are on
+            every `200`; the counts are `0` and `disowned` is empty when no
+            `reason` was sent (for the two counts ADR-126 D10 states this as
+            the reconcile's reading; `disowned` always present and `[]` is the
+            spec author's choice, not ruled). Unlike the delink's single object-or-null
+            `disowned`, this route's is an array, because the edit names no
+            method and may disown several bindings.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/User' }
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/User'
+                  - type: object
+                    required: [passkeys_revoked, sessions_revoked, disowned]
+                    properties:
+                      passkeys_revoked: { type: integer, minimum: 0, description: Passkeys deleted (every one anchored at the row when `reason` was sent; 0 otherwise). }
+                      sessions_revoked: { type: integer, minimum: 0, description: Sessions anchored at the row that were ended (0 when no `reason` was sent). }
+                      disowned:
+                        type: array
+                        description: >-
+                          Every provider binding (approved or pending, never
+                          `password`/`otp`, never a rejected row) on the
+                          replaced contacts that this edit revoked and recorded
+                          as disowned, so ADR-099 auto-link cannot re-bind it
+                          (ADR-126 OQ-i, P13). Empty when no `reason` was sent
+                          or no such binding existed.
+                        items:
+                          type: object
+                          required: [method, provider_uid]
+                          properties:
+                            method: { type: string, description: The disowned binding's method (e.g. `google`). }
+                            provider_uid: { type: string, description: The disowned binding's provider account id. }
         '400':
           description: |
             bad_json | missing_fields (neither email nor phone supplied) |
             invitation_address_immutable (the user's status is `invited`;
-            revoke the invitation and invite the corrected address)
+            revoke the invitation and invite the corrected address) |
+            invalid_reason (a `reason` other than `not_this_person`)
         '403':
           description: |
-            forbidden — the caller lacks `users:manage`, or the target is the
+            forbidden — the caller lacks `users:manage` in `{id}` (and is not
+            the direct-parent break-glass caller); or it sent `reason` as the
+            direct-parent break-glass caller (ADR-126 D10, P6); or the target is the
             tenant owner and the caller is not (only the owner may change or
-            release the owner's contacts; ADR-116 second amendment)
+            release the owner's contacts; ADR-116 second amendment); or
+            `not_available_to_api_keys` — the caller is a key session (R55,
+            human-only)
         '404':
           description: user_not_found
         '409':
@@ -12008,6 +13423,35 @@ paths:
         HARD reject that parks the account by severing its provider binding —
         a deliberate "this looks like a takeover" action; the account row is
         left active-but-unmapped, not deactivated or re-invited.
+      description: |
+        **Hard reject removes passkeys and ends sessions (ADR-126 D10, owner
+        ruling O-9 of 2026-11-29; ADR-080 amendment 2026-11-29).** With
+        `{"hard": true}` the call also deletes EVERY passkey anchored at the
+        account and ends every session anchored at it. The reject already
+        releases every address and username on the account, so after it
+        nothing signs in through an identifier on that account, a password
+        included. Nothing in any other organization is touched. Audited
+        `passkey.admin_revoke` (`reason=drift_hard_reject`);
+        the person gets a `passkey_removed` notice when a passkey was deleted.
+        A soft reject changes no passkey and no session.
+
+        **A hard reject also revokes every user API key the row holds**
+        (ADR-126 D10, owner ruling Q-W3c-5 of 2026-12-01), in the same
+        transaction: nobody legitimate held the row, so nothing it minted can
+        be trusted. Each key is audited (`user_api_key.revoke`,
+        `reason=drift_hard_reject`).
+
+        "Every session anchored at it" means every session whose anchor is this
+        account's row (`sessions.user_id`, ADR-126 P11). A session is a realm
+        object, so the person's realm session anchored here is ended and they
+        are signed out of their other organizations in the realm too; an
+        intruder session anchored at ANOTHER row is not ended, and its access
+        token for this account lives until it expires (P11 residuals 1 and 2,
+        accepted).
+
+        Gate: `users:manage` in `{id}` alone, as today (ADR-126 P4 (A), ruled
+        2026-11-30): any caller holding it, a `users:manage` service key
+        included; org admins keep hard reject.
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: path
@@ -12028,10 +13472,11 @@ paths:
                 hard: { type: boolean, default: false }
       responses:
         '200':
-          description: "OK — status=rejected, mode=soft|hard"
+          description: "OK — status=rejected, mode=soft|hard; on a hard reject also passkeys_revoked and sessions_revoked (counts)"
         '403':
           description: >-
-            forbidden: the target is the organisation owner and the caller is
+            forbidden: the caller lacks `users:manage` in the tenant (soft or
+            hard; ADR-126 P4), or the target is the organisation owner and the caller is
             not the owner (only the owner may change the owner's sign-in
             details). A failed read of the user is a store error, not a 403.
 
@@ -12049,7 +13494,88 @@ paths:
         verified-email gate). This is the explicit owner action that unblocks
         a `contact_admin_required` login — a different provider claiming an
         address already bound to another identity — without ever silently
-        transferring the binding. Owner/admin only (users:manage). Idempotent.
+        transferring the binding. Idempotent.
+      description: |
+        **BREAKING in 0.71.0 (ADR-126 D10, owner ruling O-9 of 2026-11-29;
+        ADR-080 amendment 2026-11-29; refined by round 3, ruled 2026-11-30).**
+        The call must state its reason and name the disowned login:
+        `{"reason": "not_this_person", "method": "<method>"}`.
+        `not_this_person` is the only accepted reason. No body, or a body
+        without `reason`, is `400 reason_required` (R3-Q1 ruled A); any other
+        reason is `400 invalid_reason`; `not_this_person` without `method` is
+        `400 delink_method_required` and nothing is revoked (P1; the code name
+        is the ADR reconcile's choice, the ruling left it to the builder);
+        `method` `password` or `otp` is `400 delink_method_not_linkable`,
+        nothing revoked, deleted or recorded (OQ-f). This
+        is the one wire BREAKING change of ADR-126: it answered `200` with no
+        body before.
+
+        Every delink is treated as "the delinked identity is not this person",
+        including a provider swap (the person re-adds their passkeys after).
+
+        **It also revokes every user API key the row holds** (ADR-126 D10,
+        owner ruling Q-W3c-5 of 2026-12-01), in the same transaction, when the
+        named binding is an approved one (the same condition that ends the
+        row's sessions); a no-op, or a delink naming only a pending binding,
+        revokes no key. Each key is audited (`user_api_key.revoke`,
+        `reason=identity_delinked`).
+        `method` names the binding on this contact that is not the person (one
+        contact holds at most one live binding per method). In ONE transaction
+        with the binding revoke, which stays WHOLE-ADDRESS (every live binding
+        on the contact, approved or pending, is revoked, as before; a REJECTED
+        row is never a binding, so it is neither stamped revoked nor counted in
+        `revoked_bindings`, ADR-126 OQ-k), it:
+        - takes a row lock on the `{uid}` row; a passkey registration finishing
+          concurrently either commits first (and is caught by the cut) or runs
+          after and is refused (P1a). When the registering session was revoked
+          the refusal is the plain `401` any revoked session gets (ADR-126
+          OQ-c, ruled); `409 passkey_needs_fresh_sign_in` is only for a live
+          session whose seed binding was delinked;
+        - deletes every passkey anchored at `{uid}` whose `created_at` is at or
+          after the NAMED binding's `approved_at` (the cut); older passkeys
+          stay. Only APPROVED bindings set the cut; a pending or rejected row
+          never does (P1b). Example: Victor's Google login linked on 1 January,
+          passkey on 10 January; Mallory's Microsoft login auto-linked on 3
+          March, passkey on 5 March; `method: microsoft` cuts at 3 March,
+          deletes the 5 March passkey and keeps January's;
+        - deletes the row's password when it was set at or after the cut (P3);
+        - ends every session anchored at `{uid}` (`sessions.user_id`; P11). The
+          person's realm session anchored here ends too, signing them out of
+          their other organizations in the realm; an intruder session anchored
+          at another row is not ended and its access token lives until expiry
+          (accepted residuals);
+        - records the named binding's `(method, provider_uid)` as DISOWNED on
+          this contact, so a later verified-email sign-in from that exact
+          provider account is not re-linked to it (P13). Other provider
+          accounts on the same method, and the person's other logins, are
+          unaffected. There is no route to clear the record in this version
+          (R3-Q2 ruled A).
+
+        A PENDING binding (no `approved_at`) on the named method counts
+        (OQ-a ruled A): its tuple is disowned and recorded and `disowned` is
+        filled; it sets no cut, so no passkey or password is deleted.
+
+        If the named method matches NO binding on the contact, approved or
+        pending (it was already revoked another way, for example by an address
+        edit without a reason, a deactivation, or a delink made before this
+        release; or it never existed), the call is a TRUE no-op (P1c, R3-Q3
+        ruled A, OQ-b ruled B): `200`, `revoked_bindings: 0`, `disowned: null`;
+        a method whose only row on the contact is REJECTED matches nothing and
+        is this same no-op (OQ-k ruled A);
+        nothing is revoked (the contact's other bindings stay live), deleted
+        (no passkey, no password, no session) or recorded. To remove the
+        member's passkeys then, use `POST /tenants/{tid}/users/{uid}/passkeys/revoke`;
+        for the password, the admin password set.
+
+        Nothing in any other organization is touched, apart from the realm
+        session above. Audited `passkey.admin_revoke`
+        (`reason=identity_delinked`, the passkey ids and both counts) and
+        `contact.delinked` (with the stated reason and `method`); the person
+        gets a `passkey_removed` notice when a passkey was deleted.
+
+        Gate: `users:manage` in `{id}`, as today (ADR-126 P4): any caller
+        holding it, a `users:manage` service key included. The owner guard
+        below is unchanged.
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: path
@@ -12064,12 +13590,81 @@ paths:
           name: contactId
           required: true
           schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  enum: [not_this_person]
+                  description: Why the identity is delinked. Required (ADR-126 D10); absent is `400 reason_required`.
+                method:
+                  type: string
+                  description: >-
+                    The sign-in method of the binding on this contact that is
+                    not the person (e.g. `microsoft`). Required when `reason`
+                    is `not_this_person` (ADR-126 D10, P1); absent is `400
+                    delink_method_required`. Only `password` and `otp` are refused,
+                    `400 delink_method_not_linkable` (OQ-f); there is no enum
+                    check, so an unknown provider name or a typo is the `200`
+                    no-op below. A method matching no binding (approved or
+                    pending) on the contact is a `200` true no-op (R3-Q3,
+                    OQ-b), including one whose only row is rejected (OQ-k); a
+                    pending-only method is disowned (OQ-a).
+            example: { reason: not_this_person, method: microsoft }
       responses:
         '200':
-          description: "OK — status=delinked, contact_id, revoked_bindings"
+          description: >-
+            OK — status=delinked, contact_id, revoked_bindings, reason,
+            passkeys_revoked, sessions_revoked, disowned. Also `200` when
+            the named `method` matches no binding (approved or pending; a
+            rejected row never matches, OQ-k): `revoked_bindings` is `0`,
+            nothing is revoked, deleted or recorded and `disowned` is `null`
+            (ADR-126 R3-Q3 ruled A, OQ-b ruled B, RQ-B ruled A).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [delinked] }
+                  contact_id: { type: string, format: uuid }
+                  revoked_bindings: { type: integer, minimum: 0, description: Live bindings (approved and pending) revoked on the contact; rejected rows are never stamped or counted (ADR-126 OQ-k). }
+                  reason: { type: string, enum: [not_this_person], description: The reason applied. }
+                  passkeys_revoked: { type: integer, minimum: 0, description: Passkeys deleted (those created at or after the named binding's link). }
+                  sessions_revoked: { type: integer, minimum: 0, description: Sessions anchored at the membership that were ended. }
+                  disowned:
+                    type: object
+                    nullable: true
+                    description: >-
+                      The login this delink disowned and recorded so ADR-099
+                      auto-link cannot re-bind it (ADR-126 P13, RQ-B ruled A).
+                      `null` when the named `method` matched no live binding
+                      (approved or pending; never a rejected row, OQ-k) on the
+                      contact: nothing was deleted and nothing was recorded
+                      (R3-Q3 ruled A, OQ-a). Always a single object or `null`
+                      here; the address edit's `disowned` is an array (OQ-i).
+                    required: [method, provider_uid]
+                    properties:
+                      method: { type: string, description: The disowned binding's method (the `method` the call named). }
+                      provider_uid: { type: string, description: The disowned binding's provider account id. }
+        '400':
+          description: |
+            reason_required (no body, or no `reason`) | invalid_reason (a
+            `reason` other than `not_this_person`) | delink_method_required
+            (`not_this_person` without `method`; nothing revoked) |
+            delink_method_not_linkable (`method` is `password` or `otp`;
+            nothing revoked, deleted or recorded) | bad_json
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '403':
           description: >-
-            forbidden: the target is the organisation owner and the caller is
+            forbidden: the caller lacks `users:manage` in the tenant (ADR-126
+            P4), or the target is the organisation owner and the caller is
             not the owner (only the owner may change the owner's sign-in
             details). A failed read of the user is a store error, not a 403.
         '404':
@@ -12114,8 +13709,16 @@ paths:
           description: "OK — status=handed_back, user_id, email"
         '400':
           description: from_user_id missing / same user / source account has no email
+        '403':
+          description: >-
+            forbidden: the caller lacks `users:manage` in the tenant, or the
+            target is the organisation OWNER and the caller is an in-tenant
+            `users:manage` holder other than the owner (the ONE owner guard,
+            ADR-116 amendment 2026-12-01, ADR-126 Q-W3c-6).
         '404':
-          description: target or source user not found
+          description: >-
+            user_not_found: the target user (a malformed id included) or the
+            source user is not found
 
   # ----------------------------------------- First-login step-up gate (v0.11.0)
 
@@ -12196,6 +13799,11 @@ paths:
         - BearerPlatformToken: []
           ActorToken: []
       summary: Reject a pending step-up (terminal). The contact stays unverified.
+      description: |
+        The ONE owner guard applies (ADR-116 amendment 2026-12-01, ADR-126
+        Q-W3c-6): rejecting the pending link of the organisation OWNER is
+        refused `403 forbidden` unless the caller is the owner (or a realm M2M
+        principal).
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: path
@@ -12209,6 +13817,10 @@ paths:
       responses:
         '200':
           description: OK
+        '403':
+          description: >-
+            forbidden: the caller lacks `users:manage`, or the verification
+            belongs to the organisation owner and the caller is not the owner.
 
   # ---------------------------------------------------------------- MFA Admin
 
@@ -12305,6 +13917,18 @@ paths:
         parent). The OWNER's MFA is reset only by the owner, the direct
         parent's break-glass, or a realm M2M principal; an in-tenant
         `users:manage` holder still resets everyone else (ADR-077 §4 amendment).
+
+        **Passkeys (ADR-126 D10, ruled O-7).** A reset also DELETES every
+        passkey registered from the member's row in this organization (the same
+        set as `POST /tenants/{tid}/users/{uid}/passkeys/revoke`, orphans
+        included) and nothing in any other organization, audited
+        `passkey.admin_revoke` with `reason=mfa_reset`, and noticed
+        `passkey_removed`. Without that a person who lost their passkey
+        stays challenged for it after the reset, and an attacker's passkey stays
+        a valid factor. The reset does NOT revoke sessions: a deleted passkey's
+        sessions stop at their next token mint (the passkey can no longer be
+        loaded), and an access token already minted lives out its TTL. To end
+        them at once use the passkey-revoke route, which needs `users:manage` (ADR-126 P4).
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: path
@@ -12384,6 +14008,13 @@ paths:
                   name: { type: string }
                   email: { type: string, format: email }
                   is_realm_staff: { type: boolean }
+                  passkey_reenrol_suggested:
+                    type: boolean
+                    description: >-
+                      ADR-126 D6. `true` when the caller holds only ORPHANED
+                      passkeys (registered under a relying-party id the realm no
+                      longer uses) and no active one, in a realm with passkeys on.
+                      Offer a new registration. Absent means false.
                   owned_platforms_count: { type: integer }
                   memberships:
                     type: array
@@ -12473,6 +14104,20 @@ paths:
                             "sign in again to switch". Orthogonal to
                             `pending_first_signin` and `invitation_pending`.
                             Absent means false.
+                        passkey_second_factor_only:
+                          type: boolean
+                          description: >-
+                            ADR-126 D1.4/D1.7 — sent only to a PASSKEY session, on
+                            the one organization its passkey belongs to, when the
+                            passkey can no longer open it alone: the organization
+                            gained an `active` or `suspended` domain grant after the
+                            sign-in (a tenant identity provider alone does not
+                            count), or the realm turned password sign-in off.
+                            `POST /auth/token` for it answers
+                            `403 passkey_second_factor_only` or
+                            `403 passkey_sign_in_disabled`. A passkey still answers
+                            its MFA challenge there. Offer "sign in with your
+                            organization's account". Absent means false.
         '401':
           description: unauthorized
         '404':
@@ -12656,6 +14301,16 @@ paths:
       description: |
         The SELF path for the native credential.
 
+        **Passkeys (ADR-126 D10, ruled O-7).** A CHANGE (not a first set, which has no old
+        password) deletes every passkey registered from this row through a
+        password sign-in (never another organization's), audited `passkey.admin_revoke` with `reason=password_change` and
+        noticed `passkey_removed`; passkeys registered from another method are
+        kept. Sessions end per the existing rule (every OTHER session of the
+        identity; the calling one is kept, and if the calling session is itself
+        a password-seeded passkey session it stops at its next mint). The
+        ADR-104 change-at-sign-in (`POST /auth/login` with `new_password`) does
+        the same.
+
         **Replacing an existing password requires `current_password`.** A stolen
         session must not be convertible into a permanent takeover, and changing
         the password is exactly how you lock the real owner out. A FIRST set
@@ -12764,6 +14419,13 @@ paths:
       x-realmid-human-only: true
       summary: Assign a member's username and/or a temporary password (ADR-104, ADR-111)
       description: |
+        **Passkeys (ADR-126 D10, ruled O-7).** When it sets a password it also deletes
+        every passkey registered from that row through a password sign-in, and
+        nothing in any other organization (audited
+        `passkey.admin_revoke`, `reason=password_set_by_admin`, noticed
+        `passkey_removed`), because the holder's must_change sign-in writes the
+        tuple again and would otherwise revive them.
+
         The ADMIN path. Requires `users:manage` in the tenant, held by a
         signed-in PERSON: a sign-in credential is set only by people (ADR-084),
         so a user API key session (capped or uncapped) and any service-class
@@ -12907,6 +14569,81 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
 
+  /tenants/{tid}/users/{uid}/passkeys/revoke:
+    parameters:
+      - in: path
+        name: tid
+        required: true
+        schema: { type: string, format: uuid }
+      - in: path
+        name: uid
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Users]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+      summary: Remove a member's passkeys (ADR-126 D10)
+      description: |
+        ADR-126 D10 (owner ruling O-7, 2026-11-29; gate ruled P4 and its
+        follow-up, 2026-11-30). Requires `users:manage` in the tenant, the same
+        gate as delink and drift reject. Any caller holding it may call it, a
+        `users:manage` service key included: this route is NOT human-only. The
+        round-2 pair (`users:manage` plus `sessions:revoke`) is withdrawn:
+        `users:manage` alone already ends every session on a row through the
+        admin password set, and the pair would have excluded org admins. `uid`
+        must be a member of `tid`, else `404 user_not_found` (the same collapse
+        as the other member routes); a service-account member is refused `403
+        passkey_not_for_service_accounts` (ADR-126 OQ-g).
+
+        Deletes every passkey registered from that member's row in THIS
+        organization (orphaned and unusable ones included) and revokes every
+        session signed in with one of them. **Nothing in any other organization
+        is touched**, neither passkeys nor sessions: a passkey belongs to one
+        membership (ADR-126 O-4), so the same person's passkeys elsewhere keep
+        working. Answers the two counts, `0`/`0` when the member had none.
+        Audited `passkey.admin_revoke` with the passkey ids and both counts; the
+        person gets a `passkey_removed` notice. No fresh-MFA gate, as for the
+        admin force-logout.
+
+        Admin session revocation (force-logout, revoke-all) ends passkey
+        SESSIONS but never deletes passkeys; this route is how an admin does
+        that.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200':
+          description: OK — the passkeys removed and the sessions ended (both 0 when there were none)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked, sessions_revoked]
+                properties:
+                  revoked: { type: integer, minimum: 0, description: Passkeys deleted. }
+                  sessions_revoked: { type: integer, minimum: 0, description: Passkey sessions ended. }
+        '401':
+          description: unauthorized
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: forbidden — the target is the organisation OWNER and the caller is not the owner (the ONE owner guard, ADR-126 Q-W3c-6; `forbidden`); or the caller lacks `users:manage` in this tenant (ADR-126 P4; a service key holding it is allowed); passkey_not_for_service_accounts — `uid` is a service account (ADR-126 OQ-g)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: user_not_found — no member `uid` in `tid` (missing, or in another tenant)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
   /tenants/{tid}/users/{uid}/password-reset:
     post:
       tags: [Users]
@@ -12958,10 +14695,27 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: |
+            `forbidden` — the caller lacks `users:manage` in the tenant, or the
+            target is the organisation owner and the caller is not the owner:
+            an admin cannot mail the owner a reset link (ADR-116, ADR-126 D10).
+            The owner may send themselves one.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: |
+            The owner check could not be completed (a store read failed or the
+            database was unreachable); nothing was sent. A store error that is
+            not reported as unreachable answers 500.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '404':
           description: |
-            `user_not_found` — a missing user and a user in another tenant
-            collapse to this, as on the credentials route.
+            `user_not_found` — a missing user, a malformed `uid` and a user in
+            another tenant collapse to this, as on the credentials route.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

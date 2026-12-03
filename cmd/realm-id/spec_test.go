@@ -416,6 +416,14 @@ func TestTopLevelResourceGroupsAreReviewed(t *testing.T) {
 		// has no `delete`. That is the rule working, not a gap.
 		"role-templates": true,
 		"signing-keys":   true, "sources": true, "sso-domains": true,
+		// ADR-126 passkey admin surface, ADDED with the issuer v0.154.0 re-vendor
+		// and EXPOSED by owner ruling 2026-12-03: `passkeys revoke` (a member's
+		// passkeys; a revocation, so ADR-062 §5 allows it), `related-origins
+		// list|update|check`, and the read-only `authenticator-models list` and
+		// `rp-id-candidates list`. The self-service ceremony routes under
+		// /auth/passkeys/ stay out via skipPath's /auth/ rule (they need a browser).
+		"passkeys": true, "related-origins": true,
+		"authenticator-models": true, "rp-id-candidates": true,
 		// "starter-roles" was REMOVED by ADR-101 D2/D3 (issuer, 2026-08-30).
 		// The endpoint opted a realm into the `admin`/`viewer` templates;
 		// `admin` is now part of the set every realm receives and `viewer` no

@@ -142,6 +142,11 @@ func actionVerb(method, seg string) (string, bool) {
 		// derives on its nearest static parent, so it is `proof confirm` (a reviewed
 		// group), not `contacts confirm`.
 		return seg, true
+	case "check":
+		// Added 2026-12-03 (owner ruling; ADR-062 §5) with the issuer v0.154.0
+		// re-vendor (ADR-126): `POST /platforms/{id}/passkeys/related-origins/check`
+		// is `related-origins check`. It probes the listed origins and changes nothing.
+		return seg, true
 	case "resend":
 		// Added 2026-10-19 (owner ruling; ADR-062 §5): `POST /tenants/{id}/invitations/
 		// {inviteId}/resend` is `invitations resend`. It re-sends an existing invitation.
@@ -220,14 +225,18 @@ func isAction(seg string) bool {
 // a shipped binary without anyone deciding to ship them. The lists decay only
 // by going RED, which forces the naming decision the spec re-vendor skipped.
 var listOnlyCollections = map[string]bool{
-	"audit-events":   true,
-	"events":         true,
-	"login-attempts": true,
-	"notes":          true,
-	"permissions":    true,
-	"search":         true,
-	"starter-roles":  true,
-	"stats":          true,
+	"audit-events": true,
+	// Added 2026-12-03 (owner ruling) with the issuer v0.154.0 re-vendor
+	// (ADR-126): two read-only passkey lists under /platforms/{id}/passkeys/.
+	"authenticator-models": true,
+	"rp-id-candidates":     true,
+	"events":               true,
+	"login-attempts":       true,
+	"notes":                true,
+	"permissions":          true,
+	"search":               true,
+	"starter-roles":        true,
+	"stats":                true,
 }
 
 // collectionSegments is DERIVED from the embedded spec, not hand-listed: a

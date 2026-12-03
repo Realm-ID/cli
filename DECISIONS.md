@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-45 entries. Newest first.
+46 entries. Newest first.
 
+- [2026-12-03 — Issuer v0.154.0 re-vendor exposes the ADR-126 passkey admin commands](#2026-12-03--issuer-v01540-re-vendor-exposes-the-adr-126-passkey-admin-commands)
 - [2026-11-25 — Ruling 64: federation-binding create/revoke split out of the BFF step-up list; person-only locally](#2026-11-25--ruling-64-federation-binding-createrevoke-split-out-of-the-bff-step-up-list-person-only-locally)
 - [2026-11-23 — auth workload keeps a person session and defaults the audience; step-up routes apply to every verb](#2026-11-23--auth-workload-keeps-a-person-session-and-defaults-the-audience-step-up-routes-apply-to-every-verb)
 - [2026-11-19 — doctor mints through /auth/token; saveConfig always tightens the mode](#2026-11-19--doctor-mints-through-authtoken-saveconfig-always-tightens-the-mode)
@@ -54,6 +55,12 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-03 — Issuer v0.154.0 re-vendor exposes the ADR-126 passkey admin commands
+
+**Why re-vendor now.** The BFF moved to issuer `v0.154.0` for api v0.54.1 (api `DECISIONS.md`, same date), and `scripts/issuer-pin-parity.py` requires the CLI and the BFF to pin the same issuer release, because every CLI command in session mode goes through the BFF's `/api/*` passthrough.
+
+**Owner ruling 2026-12-03: expose all of it.** The re-vendor added two new resource groups and three unclassified segments, and the review gates (`TestTopLevelResourceGroupsAreReviewed`, `TestEverySpecSegmentIsClassified`) went red. The resulting commands are `passkeys revoke`, `related-origins list|update|check`, `authenticator-models list` and `rp-id-candidates list`. `check` is an action verb because it probes the origins and changes nothing. The two listing routes have no item route, so they go in `listOnlyCollections`. The ceremony routes under `/auth/passkeys/` stay out through skipPath's `/auth/` rule, because they need a browser. Committed to main without a release, the same as the v0.152.1 re-vendor.
 
 ## 2026-11-25 — Ruling 64: federation-binding create/revoke split out of the BFF step-up list; person-only locally
 

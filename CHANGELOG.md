@@ -3,6 +3,16 @@
 Release notes for consumers of the binary. **WHAT shipped** lives here, the
 **WHY** lives in `DECISIONS.md`, and open work lives in `TODO.md`.
 
+## Unreleased
+
+### Added
+
+- **Passkey administration (ADR-126):** `passkeys revoke` removes a member's passkeys; `related-origins list`, `update` and `check` read, replace and probe the realm's related origins; `authenticator-models list` and `rp-id-candidates list` are read-only. Registering or signing in with a passkey needs a browser and stays out of the CLI.
+
+### Changed
+
+- **The embedded issuer spec is re-vendored from issuer `v0.154.0` (spec `info.version` 0.71.0), the same release the BFF pins.**
+
 ## v0.8.0 — federation-binding create and revoke need a person with a fresh TOTP; issuer spec v0.153.0 (2026-11-25)
 
 ### Changed
