@@ -16,10 +16,6 @@ inputs:
     description: 'Run `realm-id auth workload` after installing. Set to "false" to install only.'
     required: false
     default: 'true'
-  provider:
-    description: 'OIDC provider passed to `auth workload --provider`.'
-    required: false
-    default: 'github'
   audience:
     description: 'Audience of the OIDC token (the BFF that will accept it).'
     required: false
@@ -71,7 +67,6 @@ runs:
       if: ${{ inputs.login == 'true' }}
       shell: bash
       env:
-        INPUT_PROVIDER: ${{ inputs.provider }}
         INPUT_AUDIENCE: ${{ inputs.audience }}
       run: |
         set -euo pipefail

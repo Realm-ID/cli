@@ -38,6 +38,7 @@ realm-id auth whoami             # show the current session identity
 realm-id auth logout             # revoke + clear local credentials
 
 realm-id config set platform <id>    # set the active platform (fills {id}/{pid})
+realm-id config get platform         # print one config value
 realm-id config list                 # show the active configuration
 
 # typed command tree — gcloud-shaped <resource> <verb>, generated from the spec
@@ -84,6 +85,9 @@ realm-id tenants create --platform plt_abc \
   --field display_name=Acme \
   --field owner:='{"email":"boss@acme.com","display_name":"Boss"}'
 realm-id tenants describe --tenant ten_123 --output table
+# transfer the org to another member (a person's session), or delete it:
+realm-id tenants set-owner --tenant ten_123 --field owner_user_id=usr_9
+realm-id tenants delete --tenant ten_123
 
 realm-id <resource>              # list a resource's verbs
 realm-id schema                  # dump the OpenAPI contract (agent self-orientation)
@@ -293,10 +297,13 @@ scriptable (ADR-062).
 
 ```bash
 realm-id user-api-keys create --tenant T --label L (--permissions p1,p2 | --uncapped) [--user U] [--ttl-seconds N] [--totp 123456]
-realm-id platform-keys create --realm R --label L [--totp …]
+realm-id user-api-keys update --tenant T --id K --label L (--permissions p1,p2 | --uncapped) [--user U] [--ttl-seconds N] [--totp 123456]
+realm-id platform-keys create --realm R --label L [--out PATH] [--totp …]   # --out writes the key to PATH, mode 0600
+realm-id platform-keys revoke --realm R --keyId K [--totp …]                # same sessions as create
 ```
 
-`user-api-keys list|describe|revoke` stay the generated verbs.
+`user-api-keys list|describe|revoke` stay the generated verbs. `update` replaces a key's label, authority and
+TTL, and needs a person's session, like `create`.
 
 The `signing-keys` family (G14):
 

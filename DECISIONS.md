@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-46 entries. Newest first.
+47 entries. Newest first.
 
+- [2026-12-06 — Setup action drops the unused provider input; README verb coverage is tested](#2026-12-06--setup-action-drops-the-unused-provider-input-readme-verb-coverage-is-tested)
 - [2026-12-03 — Issuer v0.154.0 re-vendor exposes the ADR-126 passkey admin commands](#2026-12-03--issuer-v01540-re-vendor-exposes-the-adr-126-passkey-admin-commands)
 - [2026-11-25 — Ruling 64: federation-binding create/revoke split out of the BFF step-up list; person-only locally](#2026-11-25--ruling-64-federation-binding-createrevoke-split-out-of-the-bff-step-up-list-person-only-locally)
 - [2026-11-23 — auth workload keeps a person session and defaults the audience; step-up routes apply to every verb](#2026-11-23--auth-workload-keeps-a-person-session-and-defaults-the-audience-step-up-routes-apply-to-every-verb)
@@ -55,6 +56,12 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-06 — Setup action drops the unused provider input; README verb coverage is tested
+
+**Setup action `provider` input dropped, not given a flag.** `auth workload` takes only `--audience`; the OIDC token always comes from the runner's own GitHub endpoint, so `provider` fed nothing and `INPUT_PROVIDER` was set and never read. With the input gone, GitHub warns about an unexpected input instead of ignoring it silently. No caller in this repo or the umbrella workflows passes it. No `--provider` flag was invented.
+
+**README lists every hand-written verb the usage text lists, plus `tenants set-owner|delete` and `user-api-keys update`.** `docs_verbs_test.go` derives the hand-written list from `usage()` and checks the generated ones against `buildCommands()`, so a new usage line without a README mention fails `go test`. The generated tree as a whole is deliberately not enumerated in README (it is discoverable with `realm-id <resource>`). `cmd/realm-id/error-reference.md` is vendored from the sdk repo (hash-gated by `explain_contract_test.go`), holds error codes and no CLI verbs, and was left alone. `isPersonOnlyVerb` no longer exists: person-only routing is `personOnlyRoutes` in `step_up_routes.go`.
 
 ## 2026-12-03 — Issuer v0.154.0 re-vendor exposes the ADR-126 passkey admin commands
 

@@ -3,6 +3,16 @@
 Release notes for consumers of the binary. **WHAT shipped** lives here, the
 **WHY** lives in `DECISIONS.md`, and open work lives in `TODO.md`.
 
+## Unreleased
+
+### Removed
+
+- **`setup/action.yml` no longer has a `provider` input.** It was never passed to a command (`auth workload` has no `--provider`); the OIDC token always comes from the runner.
+
+### Changed
+
+- **README lists `user-api-keys update`, `platform-keys revoke` and `--out` on `platform-keys create`, `tenants set-owner|delete` and `config get`.** A test now fails when a verb in the usage text is missing from the README.
+
 ## v0.9.0 — passkey administration commands; issuer spec v0.154.0 (2026-12-03)
 
 ### Added

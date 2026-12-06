@@ -296,3 +296,10 @@ clean 2026-07-28 and the item was removed; this line goes at the next sweep.)*
 > memory stated by an item that was itself a memory. Recorded in the changelog's
 > preamble rather than silently corrected.
 
+
+## `setup/action.yml` provider input and README verb coverage
+
+> **CLOSED 2026-12-06.** The `provider` input and `INPUT_PROVIDER` env were removed (no `--provider` flag exists); README now lists the missing verbs, guarded by `cmd/realm-id/docs_verbs_test.go`. See `DECISIONS.md` 2026-12-06. Original items, verbatim:
+
+- [ ] **`setup/action.yml`: the `provider` input and `INPUT_PROVIDER` env feed no command**. `auth workload` has no `--provider`; drop the input or give the flag a meaning, and fix the input's description.
+- [ ] **`README.md` / `cmd/realm-id/error-reference.md` do not list the new verbs**: `platform-keys revoke`, `--out`, `tenants set-owner|delete`, `user-api-keys update`. `cmd/realm-id/commands.go` `isPersonOnlyVerb` is a stopgap until person-only verbs are derived from the spec.

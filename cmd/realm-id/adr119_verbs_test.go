@@ -50,7 +50,7 @@ func shellLines(t *testing.T, file, prefix string, env map[string]string) [][]st
 
 func TestSetupActionSignInLineIsAcceptedByTheCLI(t *testing.T) {
 	lines := shellLines(t, "../../setup/action.yml", "realm-id auth workload",
-		map[string]string{"INPUT_PROVIDER": "github", "INPUT_AUDIENCE": "https://api.realmid.dev"})
+		map[string]string{"INPUT_AUDIENCE": "https://api.realmid.dev"})
 	if len(lines) != 1 {
 		t.Fatalf("found %d `realm-id auth workload` lines in setup/action.yml, want 1", len(lines))
 	}
