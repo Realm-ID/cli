@@ -3,7 +3,7 @@
 Release notes for consumers of the binary. **WHAT shipped** lives here, the
 **WHY** lives in `DECISIONS.md`, and open work lives in `TODO.md`.
 
-## Unreleased
+## v0.10.0 — setup action drops its unused `provider` input; README lists every verb (2026-12-06)
 
 ### Removed
 
