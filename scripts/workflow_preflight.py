@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# VENDORED from claude-config skills/workflow-preflight @ 9390a3adc45e — edit canonical, not this copy
+# VENDORED from claude-config skills/workflow-preflight @ a4a7d7ff3527 — edit canonical, not this copy
 """workflow-preflight: stop GitHub Actions failures before push (`lint`, `parity`, `refs`, `calls`, `dispatch-check`, `triggers`).
 
 Canonical copy lives in claude-config `skills/workflow-preflight/scripts/`; repos carry a stamped
@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
 
 CONFIG_NAME = ".workflow-preflight.json"
 TOP_KEYS = {"tools", "toolchain", "toolchain_overrides", "local_gate", "parity_mode", "jobs", "refs", "network", "adopted",
-            "triggers", "runners", "trigger_waivers", "test_jobs", "contract_jobs"}
+            "triggers", "runners", "trigger_waivers", "test_jobs", "contract_jobs", "self_callee", "app_keys"}
 ENTRY_KEYS_LOCAL = {"local", "marker", "paths"}
 ENTRY_KEYS_WAIVER = {"waiver", "reason"}
 WAIVER_KINDS = {"ci-only", "opt-in-slow", "release-only"}
@@ -131,6 +131,20 @@ def load_config(path):
             datetime.date.fromisoformat(str(cfg["adopted"]))
         except ValueError:
             raise Fatal(f"{path}: adopted must be YYYY-MM-DD")
+    sc = cfg.get("self_callee")
+    if sc is not None:
+        if (not isinstance(sc, dict) or set(sc) - {"repo", "version_file", "version_key"}
+                or not all(isinstance(sc.get(k), str) and sc[k] for k in ("repo", "version_file"))
+                or not isinstance(sc.get("version_key", "WORKFLOW_VERSION"), str)):
+            raise Fatal(f"{path}: self_callee must be {{\"repo\": \"O/R\", \"version_file\": \"path\"[, \"version_key\": \"NAME\"]}}")
+    ak = cfg.get("app_keys")
+    if ak is not None:
+        if (not isinstance(ak, dict) or not ak
+                or not all(isinstance(k, str) and k and isinstance(v, dict) and set(v) == {"environments"}
+                           and isinstance(v["environments"], list) and v["environments"]
+                           and all(isinstance(e, str) and e for e in v["environments"]) for k, v in ak.items())):
+            raise Fatal(f"{path}: app_keys must be {{\"SECRET_NAME\": {{\"environments\": [\"env\", ...]}}, ...}} "
+                        f"with a non-empty environments list per secret")
     return cfg
 
 
@@ -1138,7 +1152,195 @@ def contract_of(text, label):
             "secrets": {str(k): (v if isinstance(v, dict) else {}) for k, v in sec.items()}}
 
 
+def self_callee_text(root, sc, gh, repo, fpath, ref):
+    """Working-tree text of a callee that is in the repo's own repository, pinned at the repo's NEXT version
+    (its stamp), whose tag is not cut yet; else None (the real check runs). Owner ruling 2026-12-05.
+    Raises CalleeUnavailable('cannot') when the version file or the tag lookup cannot be read."""
+    if sc is None or repo.lower() != sc["repo"].lower():
+        return None
+    vf = root / sc["version_file"]
+    try:
+        vtext = vf.read_text()
+    except OSError as e:
+        raise CalleeUnavailable("cannot", f"self_callee.version_file {sc['version_file']} unreadable: {e}")
+    m = re.search(rf"^[ \t]+{re.escape(sc.get('version_key', 'WORKFLOW_VERSION'))}:[ \t]*(v\d+\.\d+\.\d+)[ \t]*$", vtext, re.M)
+    if not m:
+        raise CalleeUnavailable("cannot", f"self_callee.version_file {sc['version_file']} has no "
+                                          f"{sc.get('version_key', 'WORKFLOW_VERSION')}: vX.Y.Z stamp")
+    if ref != m.group(1):
+        return None
+    f = (root / fpath).resolve()
+    if root.resolve() not in f.parents or not f.is_file():
+        return None
+    try:
+        resolve_ref(gh, repo, ref)
+    except CalleeUnavailable as e:
+        if e.kind == "bad_ref":
+            return f.read_text()  # the tag does not exist yet
+        raise
+    return None  # the tag exists: check the real one
+
+
+# --- App-key recipients (config `app_keys`) -------------------------------------------------------
+# TWIN: trace_app_key_secrets / environment_rule (and their helpers) are a behaviourally identical copy
+# of the ones in reusable-workflows scripts/gen_catalog.py, which builds catalog.json `key_recipients`
+# from the same trace. Change one, change the other. Pure: workflow text + `load(relpath) -> text | None`.
+TRACE_DEPTH = 2
+_MINT = "actions/create-github-app-token@"
+_SELF = "Just-Git-Dev/reusable-workflows/"
+_WF_REF = re.compile(r"^(?:\./|" + re.escape(_SELF) + r")\.github/workflows/([A-Za-z0-9._-]+\.yml)(?:@.*)?$")
+_ACT_REF = re.compile(r"^(?:\./|" + re.escape(_SELF) + r")actions/([A-Za-z0-9._-]+)(?:@.*)?$")
+
+
+def _uses_expr(expr, ctx, name):
+    """True when the `${{ }}` text reads `<ctx>.<name>` (ctx is `secrets` or `inputs`)."""
+    return re.search(r"\b" + ctx + r"\.(?:" + re.escape(name) + r")(?![A-Za-z0-9_-])", str(expr or "")) is not None
+
+
+def _flows_to_mint(doc, ctx, name, load, depth, unresolved):
+    """How `<ctx>.<name>` of this workflow (`secrets`) or composite action (`inputs`) reaches a mint:
+    "direct", "action:<n>", "workflow:<file>", or None. Unloadable callees are appended to unresolved."""
+    jobs = (doc.get("jobs") or {}).values() if ctx == "secrets" else [{"steps": (doc.get("runs") or {}).get("steps")}]
+    for job in jobs:
+        uses = str(job.get("uses") or "")
+        m = _WF_REF.match(uses)
+        if m and depth > 0:
+            for k, v in (job.get("secrets") or {}).items() if isinstance(job.get("secrets"), dict) else []:
+                if not _uses_expr(v, ctx, name):
+                    continue
+                text = load(f".github/workflows/{m.group(1)}")
+                if text is None:
+                    unresolved.append(f"workflow:{m.group(1)}")
+                elif _flows_to_mint(yaml.safe_load(text), "secrets", k, load, depth - 1, unresolved):
+                    return f"workflow:{m.group(1)}"
+        for step in job.get("steps") or []:
+            suses, with_ = str(step.get("uses") or ""), step.get("with") or {}
+            if suses.startswith(_MINT):
+                if _uses_expr(with_.get("private-key"), ctx, name):
+                    return "direct"
+                continue
+            a = _ACT_REF.match(suses)
+            if a and depth > 0:
+                for k, v in with_.items():
+                    if not _uses_expr(v, ctx, name):
+                        continue
+                    text = load(f"actions/{a.group(1)}/action.yml")
+                    if text is None:
+                        unresolved.append(f"action:{a.group(1)}")
+                    elif _flows_to_mint(yaml.safe_load(text), "inputs", k, load, depth - 1, unresolved):
+                        return f"action:{a.group(1)}"
+    return None
+
+
+def trace_app_key_secrets(text, load, depth=TRACE_DEPTH):
+    """(found, unresolved) for one `workflow_call` workflow: found maps each declared secret that
+    reaches an App-token mint to how ("direct" | "action:<n>" | "workflow:<file>"); unresolved lists
+    callees `load` could not supply (the caller must report these, never treat them as a pass)."""
+    doc = yaml.safe_load(text)
+    triggers = doc.get("on", doc.get(True)) or {}
+    declared = ((triggers.get("workflow_call") or {}).get("secrets") or {})
+    found, unresolved = {}, []
+    for secret in declared:
+        via = _flows_to_mint(doc, "secrets", secret, load, depth, unresolved)
+        if via:
+            found[secret] = via
+    return found, sorted(set(unresolved))
+
+
+def environment_rule(text, load):
+    """The environment rule of a workflow: the `environment` input's default, and whether it refuses
+    any other name. "Refuses" = a shell test `"$VAR" = "<default>"` (or `"${VAR:-...}" = ...`) in a
+    `run:` body or a script it calls (`actions/<dir>/<file>.sh`), where VAR is bound from
+    `inputs.environment` in a step `env:`."""
+    doc = yaml.safe_load(text)
+    triggers = doc.get("on", doc.get(True)) or {}
+    spec = ((triggers.get("workflow_call") or {}).get("inputs") or {}).get("environment") or {}
+    default = str(spec.get("default", ""))
+    bodies, vars_ = [], set()
+    for job in (doc.get("jobs") or {}).values():
+        for step in job.get("steps") or []:
+            run = str(step.get("run") or "")
+            bodies.append(run)
+            for k, v in (step.get("env") or {}).items():
+                if _uses_expr(v, "inputs", "environment"):
+                    vars_.add(k)
+            for sm in re.finditer(r"actions/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.sh", run):
+                body = load(sm.group(0))
+                if body is not None:
+                    bodies.append(body)
+    refuses = False
+    if default:
+        for var in vars_:
+            pat = r'"\$\{?' + re.escape(var) + r'(?::-[^}"]*)?\}?"\s*=\s*"' + re.escape(default) + '"'
+            refuses = refuses or any(re.search(pat, b) for b in bodies)
+    return {"default": default, "refuses_other_names": refuses}
+
+
+def app_key_findings(where, uses, callee_text, call, app_keys, load, same_org):
+    """(findings, cannot_verify) for one remote call whose callee text is `callee_text`. Inert unless the
+    call passes a configured key by name, or is a same-org `secrets: inherit`."""
+    # `same_org`: True / False / None (caller org unknown). Secret and input names are case-insensitive.
+    sec, name = call["secrets"], uses.split("@")[0]
+    passing = ([(n, k) for n, v in sec.items() for k in app_keys
+                if re.search(r"\bsecrets\.(?:" + re.escape(k) + r")(?![A-Za-z0-9_-])", str(v or ""), re.I)]
+               if isinstance(sec, dict) else [])
+    inherit = sec == "inherit" and same_org is not False  # cross-org inherit passes nothing: no key moves
+    if not passing and not inherit:
+        return [], []
+    try:
+        found, unresolved = trace_app_key_secrets(callee_text, load)
+        doc = yaml.safe_load(callee_text)
+        triggers = doc.get("on", doc.get(True)) or {}
+        declared = list(((triggers.get("workflow_call") or {}).get("secrets") or {}))
+    except (yaml.YAMLError, AttributeError, TypeError) as e:
+        return [], [f"CANNOT-VERIFY {where}: {uses}: the App-key trace could not parse the callee: {e}"]
+    out = []
+    if inherit:
+        if unresolved and not found:
+            return [], [f"CANNOT-VERIFY {where}: {uses}: App-key trace could not read {unresolved}"]
+        if found and same_org is None:
+            return [], [f"CANNOT-VERIFY {where}: caller org unknown, so `secrets: inherit` into {name} (which mints with "
+                        f"{sorted(found)}) cannot be judged; pass --repo O/R"]
+        if found:
+            out.append(f"APP_KEY_INHERIT {where}: `secrets: inherit` into {name}, which mints with its secret "
+                       f"{sorted(found)}: inherit would hand it every secret, so pass the secrets by name")
+        return out, []
+    found_lc = {f.lower() for f in found}
+    for n, k in passing:
+        decl = next((d for d in declared if d.lower() == n.lower()), None)
+        if decl is not None and decl not in found:
+            own = []
+            if _flows_to_mint(doc, "secrets", decl, load, TRACE_DEPTH, own) is None and own:
+                return [], [f"CANNOT-VERIFY {where}: {uses}: App-key trace of secrets.{decl} could not read {sorted(set(own))}"]
+        if unresolved and not found:
+            return [], [f"CANNOT-VERIFY {where}: {uses}: App-key trace could not read {unresolved}"]
+        if not found:
+            out.append(f"APP_KEY_NO_RECIPIENT {where}: {k} is passed as secrets.{n} to {name}, which has no secret "
+                       f"input reaching create-github-app-token's private-key")
+            continue
+        if n.lower() not in found_lc:
+            out.append(f"APP_KEY_WRONG_SECRET {where}: {k} is passed as secrets.{n} to {name}; its App-key secret is {sorted(found)}")
+            continue
+        env = next((v for w, v in call["with"].items() if str(w).lower() == "environment"), None)
+        if env is None:
+            env = environment_rule(callee_text, load)["default"]
+        env = str(env)
+        allowed = app_keys[k]["environments"]
+        if not env:
+            out.append(f"APP_KEY_ENV {where}: {k} reaches {name} with an EMPTY environment (pass with.environment, one of {allowed})")
+        elif "${{" in env:
+            out.append(f"APP_KEY_ENV {where}: {k} reaches {name} with environment {env!r}, an expression that cannot be proven to be one of {allowed}")
+        elif env not in allowed:
+            out.append(f"APP_KEY_ENV {where}: {k} reaches {name} with environment {env!r}, not one of {allowed}")
+    return out, []
+
+
 def cmd_calls(root, args):
+    cfg_path = Path(args.config) if args.config else root / CONFIG_NAME
+    cfg_loaded = load_config(cfg_path) if cfg_path.is_file() else {}
+    sc = cfg_loaded.get("self_callee")
+    app_keys = cfg_loaded.get("app_keys") or {}
+    n_next = 0
     wfs = load_workflows(root)
     caller_org = ((args.repo or repo_slug(root) or "").split("/")[0]).lower()
     gh = args.gh or os.environ.get("WORKFLOW_PREFLIGHT_GH") or shutil.which("gh")
@@ -1178,11 +1380,18 @@ def cmd_calls(root, args):
             except NetworkUnavailable as e:
                 warns.append(f"WARNING: tag/SHA NOT verified (offline) {where}: {e}")
         try:
-            sha = resolve_ref(gh, repo, ref)
+            text = self_callee_text(root, sc, gh, repo, fpath, ref)
+            if text is not None:
+                sha = "worktree"
+                n_next += 1
+                notes.append(f"NEXT-VERSION self-callee {where}: {uses} resolved from the working tree (tag not cut yet)")
+            else:
+                sha = resolve_ref(gh, repo, ref)
             key = (repo, sha, fpath)
             cf = cache_dir / ("__".join([repo.replace("/", "__"), sha, fpath.replace("/", "__")]))
-            text = None
-            if cf.is_file():
+            if sha == "worktree":
+                pass
+            elif cf.is_file():
                 text = cf.read_text()
                 try:
                     parse_workflow_text(cf.name, text)
@@ -1216,6 +1425,18 @@ def cmd_calls(root, args):
         for low, (n, d) in ins.items():
             if d.get("required") and "default" not in d and low not in passed:
                 findings.append(f"MISSING_INPUT {where}: required input '{n}' is not passed to {uses.split('@')[0]}")
+        if app_keys:
+            def load(rel, _repo=repo, _sha=sha):
+                if _sha == "worktree":
+                    p = (root / rel).resolve()
+                    return p.read_text() if root.resolve() in p.parents and p.is_file() else None
+                try:
+                    return fetch_callee_text(gh, _repo, rel, _sha)
+                except CalleeUnavailable:
+                    return None
+            ak_f, ak_cannot = app_key_findings(where, uses, text, c, app_keys, load,
+                                               (callee_org == caller_org) if caller_org else None)
+            findings.extend(ak_f + ak_cannot)
         sec = c["secrets"]
         required = [n for n, d in k["secrets"].items() if d.get("required")]
         if sec == "inherit":
@@ -1236,7 +1457,7 @@ def cmd_calls(root, args):
             if n.upper() not in given:
                 findings.append(f"MISSING_SECRET {where}: required secret '{n}' is not passed to {uses.split('@')[0]} (and not inherited within one org)")
     summary = (f"examined {len(calls)} calls ({n_remote} remote checked, {n_local} local left to actionlint), "
-               f"{len(contracts)} callee contracts")
+               f"{len(contracts)} callee contracts" + (f", {n_next} resolved from the working tree" if n_next else ""))
     raw_lines = sum(len(job_uses_lines(w["text"])) for w in wfs)
     if raw_lines != len(calls):
         findings.append(f"CANNOT-VERIFY self-check: {raw_lines} uses: lines of reusable workflows in the raw text but "

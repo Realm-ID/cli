@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# VENDORED from claude-config skills/workflow-preflight @ 9355a932c490 — edit canonical, not this copy
+# VENDORED from claude-config skills/workflow-preflight @ f63b787478cc — edit canonical, not this copy
 """Tests for workflow_preflight.py (W1: lint + parity) — stdlib + PyYAML, no runner to install.
 
 Fixtures are synthetic repos built in temp dirs (no checked-in tree, so the vendored copy of
@@ -2147,6 +2147,333 @@ class RunnersTests(Base):
     def test_real_post_fix_only_id_compare(self):
         rc, out = self.real("consumer-e2e-pinned.yml")
         self.assertEqual(self.codes(out), ["ID_COMPARE"], out)
+
+
+class NextVersionSelfCalleeTests(CallsTests):
+    """`calls`: a callee in the repo's OWN repository pinned at the repo's NEXT version (its stamp) is read
+    from the working tree while that tag is not cut yet (owner ruling 2026-12-05, "allow next version")."""
+
+    def setUp(self):
+        super().setUp()
+        self.remote["v6.5.1"] = "a" * 40
+        self.wf("stamp.yml", "on: workflow_dispatch\nenv:\n  WORKFLOW_VERSION: v6.6.0\n"
+                             "jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n")
+        self.wf("x.yml", CALLEE)
+        self.set_cfg()
+
+    def set_cfg(self, **over):
+        sc = {"repo": ORG, "version_file": ".github/workflows/stamp.yml"}
+        sc.update(over)
+        self.cfg(self_callee=sc)
+
+    def caller(self, ref="v6.6.0", uses=None):
+        super().caller(ref=ref, uses=uses, secrets={"TOKEN": "x"})
+
+    def calls(self):
+        return self.run_cli("calls", "--repo", "my-org/r")
+
+    def test_next_version_self_callee_passes_from_working_tree(self):
+        self.caller()
+        rc, out = self.calls()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.fetched, [])
+        self.assertIn("NEXT-VERSION self-callee c.yml:call", out)
+        self.assertIn("1 resolved from the working tree", out)
+
+    def test_working_tree_contract_is_still_checked(self):
+        self.caller()
+        self.wf("x.yml", CALLEE.replace("TOKEN: {required: true}", "TOKEN: {required: true}\n      NEED: {required: true}"))
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MISSING_SECRET", out)
+
+    def test_file_missing_in_working_tree_fails(self):
+        self.caller()
+        (self.tree / ".github" / "workflows" / "x.yml").unlink()
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("BAD_REF", out)
+        self.assertNotIn("NEXT-VERSION", out)
+
+    def test_other_version_fails(self):
+        self.caller(ref="v6.7.0")
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("BAD_REF", out)
+        self.assertNotIn("NEXT-VERSION", out)
+
+    def test_other_repo_callee_is_unaffected(self):
+        self.caller(uses="other-org/lib/.github/workflows/x.yml@v6.6.0")
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("BAD_REF", out)
+        self.assertNotIn("NEXT-VERSION", out)
+
+    def test_tag_already_exists_uses_the_real_check(self):
+        self.remote["v6.6.0"] = "b" * 40
+        self.caller()
+        self.text = CALLEE.replace("TOKEN: {required: true}", "TOKEN: {required: true}\n      NEED: {required: true}")
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)  # the fetched contract needs NEED; the tree file would pass
+        self.assertIn("MISSING_SECRET", out)
+        self.assertEqual(len(self.fetched), 1)
+        self.assertNotIn("NEXT-VERSION", out)
+
+    def test_config_absent_is_unchanged(self):
+        self.caller()
+        (self.tree / ".workflow-preflight.json").unlink()
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("BAD_REF", out)
+
+    def test_config_without_self_callee_is_unchanged(self):
+        self.caller()
+        self.cfg(local_gate="make ci")
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("BAD_REF", out)
+
+    def test_offline_tag_lookup_does_not_resolve_from_tree(self):
+        self.caller()
+        self.fail = ("cannot", "offline")
+        rc, out = self.calls()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("CANNOT-VERIFY", out)
+
+    def test_unreadable_version_file_is_cannot_verify(self):
+        self.caller()
+        self.set_cfg(version_file=".github/workflows/nope.yml")
+        rc, out = self.calls()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("CANNOT-VERIFY", out)
+
+
+KEYED = """on:
+  workflow_call:
+    inputs:
+      environment: {type: string, default: release}
+    secrets:
+      APP_KEY: {required: true}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@0123456789012345678901234567890123456789
+        with:
+          app-id: "1"
+          private-key: ${{ secrets.APP_KEY }}
+"""
+UNKEYED = KEYED.replace("private-key: ${{ secrets.APP_KEY }}", "private-key: ${{ secrets.OTHER }}")
+NESTING = """on:
+  workflow_call:
+    inputs:
+      environment: {type: string, default: release}
+    secrets:
+      OUTER_KEY: {required: true}
+jobs:
+  inner:
+    uses: ./.github/workflows/inner.yml
+    secrets:
+      APP_KEY: ${{ secrets.OUTER_KEY }}
+"""
+COMPOSITE = """on:
+  workflow_call:
+    inputs:
+      environment: {type: string, default: release}
+    secrets:
+      APP_KEY: {required: true}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./actions/mint
+        with:
+          key: ${{ secrets.APP_KEY }}
+"""
+MINT_ACTION = """runs:
+  using: composite
+  steps:
+    - uses: actions/create-github-app-token@0123456789012345678901234567890123456789
+      with:
+        private-key: ${{ inputs.key }}
+"""
+
+
+class AppKeyTests(CallsTests):
+    """`calls` with `app_keys` configured: the secret named in the config must reach an App-token mint in
+    the callee at its pinned ref, under the callee's own secret name, with an allowed non-empty environment."""
+
+    def setUp(self):
+        super().setUp()
+        self.text = KEYED
+        self.files = {}
+        self.cfg(app_keys={"RELEASE_APP_KEY": {"environments": ["release"]}})
+
+        def fetch(gh, repo, path, sha):
+            self.fetched.append((repo, path, sha))
+            if path == ".github/workflows/x.yml":
+                return self.text
+            if path in self.files:
+                return self.files[path]
+            raise self.m.CalleeUnavailable("cannot", f"cannot read {path}: 404")
+        self.m.fetch_callee_text = fetch
+
+    def key_caller(self, name="APP_KEY", with_=None, secrets=None):
+        self.caller(with_=with_ if with_ is not None else {},
+                    secrets=secrets if secrets is not None else {name: "${{ secrets.RELEASE_APP_KEY }}"})
+
+    def test_listed_workflow_right_name_allowed_env_passes(self):
+        self.key_caller()
+        rc, out = self.calls()
+        self.assertEqual(rc, 0, out)
+
+    def test_explicit_allowed_environment_passes(self):
+        self.key_caller(with_={"environment": "release"})
+        rc, out = self.calls()
+        self.assertEqual(rc, 0, out)
+
+    def test_key_to_workflow_without_key_input_fails(self):
+        self.text = UNKEYED
+        self.key_caller()
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("APP_KEY_NO_RECIPIENT", out)
+
+    def test_wrong_secret_name_fails(self):
+        self.text = KEYED.replace("      APP_KEY: {required: true}", "      APP_KEY: {required: true}\n      TOKEN: {required: false}")
+        self.key_caller(name="TOKEN")
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("APP_KEY_WRONG_SECRET", out)
+
+    def test_environment_not_allowed_fails(self):
+        self.key_caller(with_={"environment": "stage"})
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("APP_KEY_ENV", out)
+
+    def test_environment_empty_fails(self):
+        self.text = KEYED.replace("default: release", "default: ''")
+        self.key_caller()
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("APP_KEY_ENV", out)
+
+    def test_same_org_inherit_to_key_workflow_fails(self):
+        self.caller(with_={}, secrets="inherit")
+        rc, out = self.calls(repo="just-git-dev/r")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("APP_KEY_INHERIT", out)
+
+    def test_same_org_inherit_to_workflow_without_key_is_unchanged(self):
+        self.text = UNKEYED
+        self.caller(with_={}, secrets="inherit")
+        rc, out = self.calls(repo="just-git-dev/r")
+        self.assertEqual(rc, 0, out)
+
+    def test_nested_workflow_is_traced(self):
+        self.text = NESTING
+        self.files[".github/workflows/inner.yml"] = KEYED
+        self.key_caller(name="OUTER_KEY")
+        rc, out = self.calls()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("APP_KEY_", out)
+
+    def test_composite_action_is_traced(self):
+        self.text = COMPOSITE
+        self.files["actions/mint/action.yml"] = MINT_ACTION
+        self.key_caller()
+        rc, out = self.calls()
+        self.assertEqual(rc, 0, out)
+
+    def test_unreadable_nested_callee_is_cannot_verify_not_pass(self):
+        self.text = NESTING
+        self.key_caller(name="OUTER_KEY")
+        rc, out = self.calls()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("CANNOT-VERIFY", out)
+
+    def test_no_app_keys_config_is_inert(self):
+        self.cfg(local_gate="make ci")
+        self.text = UNKEYED
+        self.key_caller()
+        rc, out = self.calls()
+        self.assertNotIn("APP_KEY_", out)
+        self.assertEqual(rc, 0, out)
+
+    def test_other_secrets_are_not_checked(self):
+        self.text = UNKEYED
+        self.caller(with_={}, secrets={"APP_KEY": "${{ secrets.SOMETHING_ELSE }}"})
+        rc, out = self.calls()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("APP_KEY_", out)
+
+    def test_expression_environment_fails(self):
+        self.key_caller(with_={"environment": "${{ inputs.env }}"})
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("APP_KEY_ENV", out)
+
+    def test_inherit_unknown_caller_org_is_cannot_verify(self):
+        self.text = KEYED.replace("required: true", "required: false")  # optional: only the key trace can object
+        self.caller(with_={}, secrets="inherit")
+        rc, out = self.calls(repo="")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("CANNOT-VERIFY", out)
+
+    def test_inherit_unknown_caller_org_without_key_is_not_flagged(self):
+        self.text = UNKEYED.replace("required: true", "required: false")
+        self.caller(with_={}, secrets="inherit")
+        rc, out = self.calls(repo="")
+        self.assertEqual(rc, 0, out)
+
+    def test_inherit_cross_org_adds_no_app_key_finding(self):
+        self.caller(with_={}, secrets="inherit")
+        rc, out = self.calls()  # caller org my-org, callee org Just-Git-Dev
+        self.assertNotIn("APP_KEY_", out)
+
+    def test_lowercase_secret_reference_is_recognised(self):
+        self.key_caller(secrets={"APP_KEY": "${{ secrets.release_app_key }}"})
+        rc, out = self.calls()
+        self.assertEqual(rc, 0, out)
+        self.key_caller(secrets={"APP_KEY": "${{ secrets.release_app_key }}"}, with_={"environment": "stage"})
+        rc, out = self.calls()
+        self.assertIn("APP_KEY_ENV", out)
+
+    def test_lowercase_passed_secret_name_is_not_wrong_secret(self):
+        self.key_caller(name="app_key")
+        rc, out = self.calls()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("APP_KEY_WRONG_SECRET", out)
+
+    def test_environment_input_name_is_case_insensitive(self):
+        self.key_caller(with_={"Environment": "stage"})
+        rc, out = self.calls()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("APP_KEY_ENV", out)
+
+    def test_passed_secret_unresolved_is_cannot_verify_even_if_another_is_found(self):
+        self.text = NESTING.replace("      OUTER_KEY: {required: true}",
+                                    "      OUTER_KEY: {required: true}\n      APP_KEY: {required: false}").replace(
+            "jobs:\n", "jobs:\n  direct:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/create-github-app-token@"
+            "0123456789012345678901234567890123456789\n        with:\n          private-key: ${{ secrets.APP_KEY }}\n", 1)
+        self.key_caller(name="OUTER_KEY")  # inner.yml is not fetchable
+        rc, out = self.calls()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("CANNOT-VERIFY", out)
+
+    def test_bad_app_keys_config_is_rejected(self):
+        self.cfg(app_keys={"K": {"environments": []}})
+        self.key_caller()
+        rc, out = self.calls()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("app_keys", out)
+
+
+for _n in dir(CallsTests):  # reuse CallsTests' setUp stubs only; its own tests are not re-run here
+    if _n.startswith("test_"):
+        setattr(NextVersionSelfCalleeTests, _n, None)
+        setattr(AppKeyTests, _n, getattr(AppKeyTests, _n) if _n in AppKeyTests.__dict__ else None)
 
 
 if __name__ == "__main__":
