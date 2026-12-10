@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-47 entries. Newest first.
+48 entries. Newest first.
 
+- [2026-12-10 — Adopt reusable-workflows v6.9.0 (F-052..F-055): re-vendor preflight, enforce the caches check](#2026-12-10--adopt-reusable-workflows-v690-f-052f-055-re-vendor-preflight-enforce-the-caches-check)
 - [2026-12-06 — Setup action drops the unused provider input; README verb coverage is tested](#2026-12-06--setup-action-drops-the-unused-provider-input-readme-verb-coverage-is-tested)
 - [2026-12-03 — Issuer v0.154.0 re-vendor exposes the ADR-126 passkey admin commands](#2026-12-03--issuer-v01540-re-vendor-exposes-the-adr-126-passkey-admin-commands)
 - [2026-11-25 — Ruling 64: federation-binding create/revoke split out of the BFF step-up list; person-only locally](#2026-11-25--ruling-64-federation-binding-createrevoke-split-out-of-the-bff-step-up-list-person-only-locally)
@@ -56,6 +57,12 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-10 — Adopt reusable-workflows v6.9.0 (F-052..F-055): re-vendor preflight, enforce the caches check
+
+Why: owner ruling 2026-12-10, adopt RW v6.9.0 (F-052..F-055).
+What: cli calls no RW workflow, so no pin moved. Preflight re-vendored (0 drift). The caches check runs in make workflow-parity and is enforced with no waivers (10 jobs, 0 findings).
+Stayed pinned: nothing to pin.
 
 ## 2026-12-06 — Setup action drops the unused provider input; README verb coverage is tested
 

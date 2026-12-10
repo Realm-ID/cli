@@ -6,6 +6,7 @@
     "tests.yml:test-min": {"go": "1.23", "reason": "go.mod minimum leg, matches goreleaser; DECISIONS.md 2026-11-03"}
   },
   "local_gate": "make check",
+  "caches": {"enforce": true, "waivers": []},
   "adopted": "2026-10-20",
   "jobs": {
     "tests.yml:test": {"local": "go test -race ./...", "marker": "go-test"},

@@ -73,6 +73,7 @@ workflow-lint:
 workflow-parity:
 	@echo "::preflight-step::workflow-parity"
 	python3 scripts/workflow_preflight.py parity
+	python3 scripts/workflow_preflight.py caches
 
 todo-hygiene:
 	python3 scripts/todo_hygiene.py

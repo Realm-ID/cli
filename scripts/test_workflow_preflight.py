@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# VENDORED from claude-config skills/workflow-preflight @ f63b787478cc — edit canonical, not this copy
+# VENDORED from claude-config skills/workflow-preflight @ 4e2328ebbfd2 — edit canonical, not this copy
 """Tests for workflow_preflight.py (W1: lint + parity) — stdlib + PyYAML, no runner to install.
 
 Fixtures are synthetic repos built in temp dirs (no checked-in tree, so the vendored copy of
@@ -1465,6 +1465,7 @@ class GhFacingCallsTests(Base):
         self.assertEqual(self.requests()[0][0], f"repos/{ORG}/git/ref/tags/v1.2.3")
 
 
+# Intentional canary: a value that must NEVER appear in any output; the tests write it into fixtures to prove it is not echoed.
 SECRET_VALUE = "SUPER-SECRET-VALUE-8841"
 
 # A stand-in for `gh api` (the injectable network): serves the names fixture and workflow files from
@@ -1519,9 +1520,9 @@ def refs_wf(expr, environment=None, on="workflow_dispatch", extra_step=""):
 
 
 class RefsBase(Base):
-    def names(self, repo_s=(), repo_v=(), org_s=(), org_v=(), envs=None, errors=None, dependabot=None):
-        n = {"repo": {"secrets": list(repo_s), "variables": list(repo_v)},
-             "org": {"secrets": list(org_s), "variables": list(org_v)},
+    def names(self, repo_names=(), repo_v=(), org_names=(), org_v=(), envs=None, errors=None, dependabot=None):
+        n = {"repo": {"secrets": list(repo_names), "variables": list(repo_v)},
+             "org": {"secrets": list(org_names), "variables": list(org_v)},
              "environments": {e: {"secrets": list(v.get("secrets", [])), "variables": list(v.get("variables", []))}
                               for e, v in (envs or {}).items()},
              "errors": errors or {}}
@@ -1551,30 +1552,30 @@ class RefsBase(Base):
 class RefsTests(RefsBase):
     def test_T3a_missing_secret_is_a_finding(self):
         self.wf("rotate.yml", refs_wf("secrets.R2_ACCESS_KEY_ID"))
-        rc, out = self.refs(self.names(repo_s=["OTHER"]))
+        rc, out = self.refs(self.names(repo_names=["OTHER"]))
         self.assertEqual(rc, 1, out)
         self.assertIn("MISSING", out)
         self.assertIn("R2_ACCESS_KEY_ID", out)
 
     def test_present_in_repo_or_org_is_clean_and_prints_the_positive_control(self):
         self.wf("a.yml", refs_wf("secrets.A_KEY") + "          V: ${{ vars.B_VAR }}\n")
-        rc, out = self.refs(self.names(repo_s=["A_KEY"], org_v=["B_VAR"]))
+        rc, out = self.refs(self.names(repo_names=["A_KEY"], org_v=["B_VAR"]))
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"examined: 1 workflows, 1 jobs, 2 references \(1 secrets, 1 vars, 0 dynamic, 0 optional, 0 GITHUB_TOKEN\)")
         self.assertIn("live names: repo 1/0, org-visible 0/1", out)
 
     def test_names_compare_case_insensitively_and_bracket_form_is_read(self):
         self.wf("a.yml", refs_wf("secrets['a_key']"))
-        rc, out = self.refs(self.names(repo_s=["A_KEY"]))
+        rc, out = self.refs(self.names(repo_names=["A_KEY"]))
         self.assertEqual(rc, 0, out)
         self.wf("a.yml", refs_wf("secrets['NOPE']"))
-        rc, out = self.refs(self.names(repo_s=["A_KEY"]))
+        rc, out = self.refs(self.names(repo_names=["A_KEY"]))
         self.assertEqual(rc, 1, out)
         self.assertIn("MISSING", out)
 
     def test_a_quoted_literal_is_not_a_reference(self):
         self.wf("a.yml", refs_wf("format('{0}', 'secrets.NOT_A_REF')") + "          R: ${{ secrets.REAL }}\n")
-        rc, out = self.refs(self.names(repo_s=["REAL"]))
+        rc, out = self.refs(self.names(repo_names=["REAL"]))
         self.assertEqual(rc, 0, out)
         self.assertIn("1 references", out)
 
@@ -1687,7 +1688,7 @@ class RefsTests(RefsBase):
 
     def test_T3h_no_variable_value_appears_anywhere(self):
         self.wf("a.yml", refs_wf("vars.MODE") + "          S: ${{ secrets.NOPE }}\n")
-        n = self.names(repo_v=[{"name": "MODE", "value": SECRET_VALUE}], org_s=[{"name": "ORG", "value": SECRET_VALUE}])
+        n = self.names(repo_v=[{"name": "MODE", "value": SECRET_VALUE}], org_names=[{"name": "ORG", "value": SECRET_VALUE}])
         rc, out = self.refs(n)
         self.assertEqual(rc, 1, out)
         self.assertNotIn(SECRET_VALUE, out)
@@ -1709,7 +1710,7 @@ class RefsTests(RefsBase):
 
     def test_T3i_a_403_is_cannot_verify_never_clean(self):
         self.wf("a.yml", refs_wf("secrets.A_KEY"))
-        rc, out = self.refs(self.names(repo_s=["A_KEY"], errors={"repo.secrets": 403}))
+        rc, out = self.refs(self.names(repo_names=["A_KEY"], errors={"repo.secrets": 403}))
         self.assertEqual(rc, 2, out)
         self.assertIn("CANNOT-VERIFY", out)
         self.assertIn("403", out)
@@ -1731,7 +1732,7 @@ class RefsTests(RefsBase):
     def test_T3j_emptiness_guard_makes_the_reference_optional(self):
         guard = "      - if: secrets.SLACK_URL != ''\n        run: echo notify\n        env:\n          U: ${{ secrets.SLACK_URL }}\n"
         self.wf("a.yml", refs_wf("secrets.A_KEY", extra_step=guard))
-        rc, out = self.refs(self.names(repo_s=["A_KEY"]))
+        rc, out = self.refs(self.names(repo_names=["A_KEY"]))
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, r"2 optional|, 2 optional")
         self.assertNotIn("MISSING", out)
@@ -1778,10 +1779,10 @@ class RefsTests(RefsBase):
 
     def test_Q8_pull_request_secret_absent_from_dependabot_store_warns_only(self):
         self.wf("pr.yml", refs_wf("secrets.A_KEY", on="pull_request"))
-        rc, out = self.refs(self.names(repo_s=["A_KEY"], dependabot=[]))
+        rc, out = self.refs(self.names(repo_names=["A_KEY"], dependabot=[]))
         self.assertEqual(rc, 0, out)
         self.assertIn("WARN DEPENDABOT_GAP", out)
-        rc, out = self.refs(self.names(repo_s=["A_KEY"], dependabot=["A_KEY"]))
+        rc, out = self.refs(self.names(repo_names=["A_KEY"], dependabot=["A_KEY"]))
         self.assertNotIn("DEPENDABOT_GAP", out)
 
 
@@ -1793,11 +1794,11 @@ DISPATCH_LOCAL = refs_wf("secrets.PRESENT")
 
 
 class DispatchCheckTests(RefsBase):
-    def setup_remote(self, remote=DISPATCH_REMOTE, secrets=("PRESENT",)):
+    def setup_remote(self, remote=DISPATCH_REMOTE, slot_names=("PRESENT",)):
         d, gh = self.stub_gh()
         (d / "contents" / "main").mkdir(parents=True, exist_ok=True)
         (d / "contents" / "main" / "x.yml").write_text(remote)
-        (d / "names.json").write_text(json.dumps({"repo": {"secrets": list(secrets), "variables": []},
+        (d / "names.json").write_text(json.dumps({"repo": {"secrets": list(slot_names), "variables": []},
                                                   "org": {"secrets": [], "variables": []}, "environments": {}}))
         self.wf("x.yml", DISPATCH_LOCAL)  # the checked-out file differs from the remote one
         return d, gh
@@ -1812,15 +1813,15 @@ class DispatchCheckTests(RefsBase):
         self.assertIn("MISSING", out)
         self.assertIn("R2_ACCESS_KEY_ID", out)
         self.assertIn("contents/.github/workflows/x.yml?ref=main", (d / "calls.log").read_text())
-        self.assertIn("secrets-named: 1", out)
+        self.assertIn("named-slots: 1", out)
 
     def test_passes_when_the_remote_names_resolve(self):
-        d, gh = self.setup_remote(secrets=("R2_ACCESS_KEY_ID",))
+        d, gh = self.setup_remote(slot_names=("R2_ACCESS_KEY_ID",))
         rc, out = self.dc(gh, "-f", "mode=dry")
         self.assertEqual(rc, 0, out)
 
     def test_input_checks(self):
-        d, gh = self.setup_remote(secrets=("R2_ACCESS_KEY_ID",))
+        d, gh = self.setup_remote(slot_names=("R2_ACCESS_KEY_ID",))
         rc, out = self.dc(gh, "-f", "mode=dry", "-f", "bogus=1")
         self.assertEqual((rc, "UNKNOWN_DISPATCH_INPUT" in out), (1, True), out)
         rc, out = self.dc(gh)
@@ -1844,7 +1845,7 @@ class DispatchCheckTests(RefsBase):
         (d / "fail.json").write_text(json.dumps({"actions/secrets": 403}))
         rc, out = self.dc(gh, "-f", "mode=dry")
         self.assertEqual(rc, 2, out)
-        self.assertIn("secrets-named: 1", out)
+        self.assertIn("named-slots: 1", out)
 
     def test_another_repos_config_is_not_used(self):
         d, gh = self.setup_remote()
@@ -2474,6 +2475,171 @@ for _n in dir(CallsTests):  # reuse CallsTests' setUp stubs only; its own tests 
     if _n.startswith("test_"):
         setattr(NextVersionSelfCalleeTests, _n, None)
         setattr(AppKeyTests, _n, getattr(AppKeyTests, _n) if _n in AppKeyTests.__dict__ else None)
+
+
+class CachesTests(Base):
+    """`caches`: a build cache restored in a publish/deploy job. Report-only unless enforced."""
+
+    def go(self, enforce=False, waivers=None, **kw):
+        r = {"enforce": enforce}
+        if waivers is not None:
+            r["waivers"] = waivers
+        self.cfg(caches=r, **kw)
+        return self.run_cli("caches")
+
+    def job(self, perms="id-token: write", steps="", wf_perms=""):
+        p = f"    permissions:\n      {perms}\n" if perms else ""
+        return (f"on: workflow_call\n{wf_perms}jobs:\n  deploy:\n    runs-on: ubuntu-24.04\n{p}"
+                f"    steps:\n{steps}")
+
+    GO = "      - uses: actions/setup-go@v5\n"
+    LONG = "a reason that is long enough"
+
+    def test_setup_go_default_cache_in_id_token_job(self):
+        self.wf("a.yml", self.job(steps=self.GO))
+        rc, out = self.go(enforce=True)
+        self.assertIn("PUBLISH_CACHE a.yml:deploy", out)
+        self.assertIn("caches: examined 1 jobs in 1 workflows, 1 findings", out)
+        self.assertEqual(rc, 1, out)
+
+    def test_report_only_by_default_warns_exit_0(self):
+        self.wf("a.yml", self.job(steps=self.GO))
+        rc, out = self.go()
+        self.assertIn("WARN PUBLISH_CACHE a.yml:deploy", out)
+        self.assertEqual(rc, 0, out)
+
+    def test_test_only_job_with_cache_is_quiet(self):
+        self.wf("a.yml", self.job(perms="contents: read", steps=self.GO))
+        rc, out = self.go(enforce=True)
+        self.assertNotIn("PUBLISH_CACHE", out)
+        self.assertEqual(rc, 0, out)
+
+    def test_cache_false_is_quiet(self):
+        self.wf("a.yml", self.job(steps=self.GO + "        with:\n          cache: false\n"))
+        rc, out = self.go(enforce=True)
+        self.assertNotIn("PUBLISH_CACHE", out)
+        self.assertEqual(rc, 0, out)
+
+    def test_setup_node_and_python_need_a_cache_key(self):
+        self.wf("a.yml", self.job(steps="      - uses: actions/setup-node@v4\n      - uses: actions/setup-python@v5\n"))
+        self.assertNotIn("PUBLISH_CACHE", self.go(enforce=True)[1])
+        self.wf("a.yml", self.job(steps="      - uses: actions/setup-node@v4\n        with:\n          cache: npm\n"))
+        self.assertIn("PUBLISH_CACHE a.yml:deploy", self.go(enforce=True)[1])
+        self.wf("a.yml", self.job(steps="      - uses: actions/setup-python@v5\n        with:\n          cache: pip\n"))
+        self.assertIn("PUBLISH_CACHE a.yml:deploy", self.go(enforce=True)[1])
+
+    def test_setup_node_package_manager_cache_default_from_v5(self):
+        node = "      - uses: actions/setup-node@v5\n"
+        self.wf("a.yml", self.job(steps=node))
+        self.assertIn("PUBLISH_CACHE a.yml:deploy", self.go(enforce=True)[1])
+        self.wf("a.yml", self.job(steps=node + "        with:\n          package-manager-cache: false\n"))
+        self.assertNotIn("PUBLISH_CACHE", self.go(enforce=True)[1])
+        self.wf("a.yml", self.job(steps=node + "        with:\n          package-manager-cache: ${{ inputs.p }}\n"))
+        self.assertIn("UNRESOLVED a.yml:deploy", self.go(enforce=True)[1])
+        sha = "      - uses: actions/setup-node@" + "a" * 40 + "  # v7.1.0\n"
+        self.wf("a.yml", self.job(steps=sha))
+        self.assertIn("PUBLISH_CACHE a.yml:deploy", self.go(enforce=True)[1])
+
+    def test_actions_cache_and_restore(self):
+        for u in ("actions/cache@v4", "actions/cache/restore@v4"):
+            self.wf("a.yml", self.job(steps=f"      - uses: {u}\n        with:\n          path: x\n          key: k\n"))
+            self.assertIn("PUBLISH_CACHE a.yml:deploy", self.go(enforce=True)[1], u)
+
+    def test_buildx_cache_from_gha(self):
+        step = ("      - uses: docker/build-push-action@v6\n        with:\n          push: false\n"
+                "          cache-from: type=gha\n")
+        self.wf("a.yml", self.job(steps=step))
+        self.assertIn("PUBLISH_CACHE a.yml:deploy", self.go(enforce=True)[1])
+        self.wf("a.yml", self.job(steps=step.replace("type=gha", "type=registry,ref=x")))
+        self.assertNotIn("PUBLISH_CACHE", self.go(enforce=True)[1])
+
+    def test_expression_cache_is_unresolved(self):
+        self.wf("a.yml", self.job(steps=self.GO + "        with:\n          cache: ${{ inputs.c }}\n"))
+        rc, out = self.go(enforce=True)
+        self.assertIn("UNRESOLVED a.yml:deploy", out)
+        self.assertNotIn("PUBLISH_CACHE", out)
+        self.assertEqual(rc, 1, out)
+
+    def test_buildx_expression_cache_from_is_unresolved_even_if_it_names_gha(self):
+        # An opt-in input (`inputs.build_cache && 'type=gha' || ''`) is decided by the caller at
+        # run time; the checker cannot tell on from off, so it reports UNRESOLVED, not PUBLISH_CACHE.
+        step = ("      - uses: docker/build-push-action@v6\n        with:\n          push: true\n"
+                "          cache-from: ${{ inputs.build_cache && 'type=gha' || '' }}\n")
+        self.wf("a.yml", self.job(steps=step))
+        rc, out = self.go(enforce=True)
+        self.assertIn("UNRESOLVED a.yml:deploy", out)
+        self.assertNotIn("PUBLISH_CACHE", out)
+
+    def test_publish_predicate(self):
+        gh = "      - run: gh release create v1\n"
+        cases = [  # (perms, steps, publish?)
+            ("packages: write", "", True),
+            ("contents: write", "", False),
+            ("contents: write", gh, True),
+            ("contents: write", "      - run: git tag v1 && git push --tags\n", True),
+            ("contents: write", "      - uses: softprops/action-gh-release@v2\n", True),
+            ("contents: read", gh, False),
+            ("contents: read", "      - run: docker push img\n", True),
+            ("contents: read", "      - uses: docker/build-push-action@v6\n        with:\n          push: true\n", True),
+            ("contents: read", "      - run: gcloud run deploy svc --image x\n", True),
+            ("contents: read", "      - run: gcloud functions deploy f\n", True),
+            ("contents: read", "      - run: gcloud app deploy\n", True),
+            ("contents: read", "      - run: gcloud deploy releases create r\n", True),
+            ("contents: read", "      - run: gcloud run services update s\n", True),
+            ("contents: read", "      - run: gcloud run services list\n", False),
+        ]
+        for perms, steps, want in cases:
+            self.wf("a.yml", self.job(perms=perms, steps=self.GO + steps))
+            out = self.go(enforce=True)[1]
+            self.assertEqual("PUBLISH_CACHE a.yml:deploy" in out, want, (perms, steps, out))
+
+    def test_workflow_level_permissions_are_the_fallback(self):
+        self.wf("a.yml", self.job(perms="", steps=self.GO, wf_perms="permissions:\n  id-token: write\n"))
+        self.assertIn("PUBLISH_CACHE a.yml:deploy", self.go(enforce=True)[1])
+        # job-level permissions win over workflow-level
+        self.wf("a.yml", self.job(perms="contents: read", steps=self.GO, wf_perms="permissions:\n  id-token: write\n"))
+        self.assertNotIn("PUBLISH_CACHE", self.go(enforce=True)[1])
+
+    def test_write_all_counts_as_all_writes(self):
+        self.wf("a.yml", self.job(perms="", steps=self.GO, wf_perms="permissions: write-all\n"))
+        self.assertIn("PUBLISH_CACHE a.yml:deploy", self.go(enforce=True)[1])
+
+    def test_reusable_call_job_is_not_checked(self):
+        self.wf("a.yml", "on: push\njobs:\n  call:\n    uses: o/r/.github/workflows/x.yml@v1\n"
+                         "    permissions:\n      id-token: write\n")
+        rc, out = self.go(enforce=True)
+        self.assertNotIn("PUBLISH_CACHE", out)
+        self.assertEqual(rc, 0, out)
+
+    def test_valid_waiver_suppresses(self):
+        self.wf("a.yml", self.job(steps=self.GO))
+        wv = [{"job": "a.yml:deploy", "code": "PUBLISH_CACHE", "reason": self.LONG}]
+        rc, out = self.go(enforce=True, waivers=wv)
+        self.assertNotIn("PUBLISH_CACHE", out)
+        self.assertEqual(rc, 0, out)
+
+    def test_bad_waivers_invalid_and_cover_nothing(self):
+        self.wf("a.yml", self.job(steps=self.GO))
+        for wv in ({"job": "a.yml:deploy", "code": "PUBLISH_CACHE", "reason": "short"},
+                   {"job": "a.yml:deploy", "code": "NOPE", "reason": self.LONG},
+                   {"job": "nocolon", "code": "PUBLISH_CACHE", "reason": self.LONG},
+                   {"job": "a.yml:deploy", "code": "PUBLISH_CACHE", "reason": self.LONG, "x": 1}, "str"):
+            rc, out = self.go(enforce=True, waivers=[wv])
+            self.assertIn("WAIVER_INVALID", out, wv)
+            self.assertEqual(rc, 1)
+
+    def test_bad_config_exit_2(self):
+        self.wf("a.yml", self.job(steps=self.GO))
+        for bad in ({"enforce": "yes"}, {"nope": 1}, "x", {"waivers": "x"}):
+            self.cfg(caches=bad)
+            rc, out = self.run_cli("caches")
+            self.assertEqual(rc, 2, (bad, out))
+
+    def test_zero_jobs_exit_2(self):
+        self.wf("a.yml", "on: push\njobs: {}\n")
+        rc, out = self.go()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("examined 0 jobs", out)
 
 
 if __name__ == "__main__":

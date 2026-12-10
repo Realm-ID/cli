@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# VENDORED from claude-config skills/workflow-preflight @ a4a7d7ff3527 — edit canonical, not this copy
+# VENDORED from claude-config skills/workflow-preflight @ 1e968c167055 — edit canonical, not this copy
 """workflow-preflight: stop GitHub Actions failures before push (`lint`, `parity`, `refs`, `calls`, `dispatch-check`, `triggers`).
 
 Canonical copy lives in claude-config `skills/workflow-preflight/scripts/`; repos carry a stamped
@@ -11,6 +11,7 @@ vendored copy (vendor.sh). Never edit a vendored copy. See SKILL.md for the code
   workflow_preflight.py dispatch-check -R O/R <workflow.yml> --ref REF [-f k=v ...]   (reads the workflow AT REF)
   workflow_preflight.py triggers [--root R] [--config F]   (CI trigger policy D8; warns unless enforced)
   workflow_preflight.py runners [--root R] [--config F]   (ubuntu-latest / Playwright / image-ID guard; warns unless enforced)
+  workflow_preflight.py caches [--root R] [--config F]    (build cache restored in a publish/deploy job; warns unless enforced)
   workflow_preflight.py calls  [--root R] [--repo O/R] [--gh P]   (reusable-workflow contract: ref, inputs, secrets)
 
 Exit 0 clean (WARN lines allowed), 1 findings, 2 usage / config / parse error or a check that
@@ -40,7 +41,7 @@ except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
 
 CONFIG_NAME = ".workflow-preflight.json"
 TOP_KEYS = {"tools", "toolchain", "toolchain_overrides", "local_gate", "parity_mode", "jobs", "refs", "network", "adopted",
-            "triggers", "runners", "trigger_waivers", "test_jobs", "contract_jobs", "self_callee", "app_keys"}
+            "triggers", "runners", "caches", "trigger_waivers", "test_jobs", "contract_jobs", "self_callee", "app_keys"}
 ENTRY_KEYS_LOCAL = {"local", "marker", "paths"}
 ENTRY_KEYS_WAIVER = {"waiver", "reason"}
 WAIVER_KINDS = {"ci-only", "opt-in-slow", "release-only"}
@@ -670,8 +671,8 @@ def scan_refs(wfs, rcfg):
                                  "slot": path[0] if path else None, "optional": (kind, name) in g,
                                  "declared": kind == "secrets" and name in declared,
                                  "pr": bool(w["triggers"] & {"pull_request", "pull_request_target"})})
-    named = sum(1 for r in refs if r["kind"] == "secrets" and r["name"] != "GITHUB_TOKEN") + len(inherit)
-    return {"refs": refs, "jobs": jobs_n, "inherit": inherit, "secrets_named": named, "notes": notes}
+    named_slots = sum(1 for r in refs if r["kind"] == "secrets" and r["name"] != "GITHUB_TOKEN") + len(inherit)
+    return {"refs": refs, "jobs": jobs_n, "inherit": inherit, "named_slots": named_slots, "notes": notes}
 
 
 class Names:
@@ -870,7 +871,7 @@ def run_refs(wfs, cfg, repo, loader, static, announce=False):
     rcfg = validate_refs_config(cfg)
     scan = scan_refs(wfs, rcfg)
     if announce:
-        print(f"secrets-named: {scan['secrets_named']}")
+        print(f"named-slots: {scan['named_slots']}")
     if not wfs or not scan["jobs"]:
         print(f"examined: {len(wfs)} workflows, {scan['jobs']} jobs")
         raise Fatal("0 workflows/jobs examined; a check that looked at nothing proves nothing")
@@ -1030,6 +1031,15 @@ def resolve_ref(gh, repo, ref):
     raise _unreadable(gh, repo, ref, (p.stderr.strip().splitlines() or ["failed"])[0])
 
 
+def write_public_cache(path, page):
+    """Atomically store `page`, the text of a PUBLIC workflow file as returned by fetch_callee_text.
+    Nothing credential-bearing flows here: the gh call that fetched it authenticates on its own."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    tmp.write_text(page)
+    os.replace(tmp, path)
+
+
 def fetch_callee_text(gh, repo, path, sha):
     """Raw text of `path` in `repo` at commit `sha`. A failure where `sha` is not a commit of a readable
     repo is a BAD_REF (a typo'd pin), anything else CANNOT-VERIFY. Tests replace this function."""
@@ -1117,7 +1127,7 @@ def reusable_calls(wfs):
                 if k in wth:
                     wth[k] = s
             out.append({"wf": w["name"], "job": jid, "uses": u, "comment": comment,
-                        "with": wth, "secrets": job.get("secrets")})
+                        "with": wth, "passed": job.get("secrets")})
     return out
 
 
@@ -1147,9 +1157,9 @@ def contract_of(text, label):
         return None
     wc = wc if isinstance(wc, dict) else {}
     ins = wc.get("inputs") if isinstance(wc.get("inputs"), dict) else {}
-    sec = wc.get("secrets") if isinstance(wc.get("secrets"), dict) else {}
+    declared_in = wc.get("secrets") if isinstance(wc.get("secrets"), dict) else {}
     return {"inputs": {str(k): (v if isinstance(v, dict) else {}) for k, v in ins.items()},
-            "secrets": {str(k): (v if isinstance(v, dict) else {}) for k, v in sec.items()}}
+            "declared": {str(k): (v if isinstance(v, dict) else {}) for k, v in declared_in.items()}}
 
 
 def self_callee_text(root, sc, gh, repo, fpath, ref):
@@ -1280,11 +1290,11 @@ def app_key_findings(where, uses, callee_text, call, app_keys, load, same_org):
     """(findings, cannot_verify) for one remote call whose callee text is `callee_text`. Inert unless the
     call passes a configured key by name, or is a same-org `secrets: inherit`."""
     # `same_org`: True / False / None (caller org unknown). Secret and input names are case-insensitive.
-    sec, name = call["secrets"], uses.split("@")[0]
-    passing = ([(n, k) for n, v in sec.items() for k in app_keys
+    passed, name = call["passed"], uses.split("@")[0]
+    passing = ([(n, k) for n, v in passed.items() for k in app_keys
                 if re.search(r"\bsecrets\.(?:" + re.escape(k) + r")(?![A-Za-z0-9_-])", str(v or ""), re.I)]
-               if isinstance(sec, dict) else [])
-    inherit = sec == "inherit" and same_org is not False  # cross-org inherit passes nothing: no key moves
+               if isinstance(passed, dict) else [])
+    inherit = passed == "inherit" and same_org is not False  # cross-org inherit passes nothing: no key moves
     if not passing and not inherit:
         return [], []
     try:
@@ -1398,11 +1408,9 @@ def cmd_calls(root, args):
                 except Fatal:
                     text = None  # a torn or corrupt cache file is ignored and refetched
             if text is None:
-                text = fetch_callee_text(gh, repo, fpath, sha)
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                tmp = cf.with_name(cf.name + f".tmp{os.getpid()}")
-                tmp.write_text(text)
-                os.replace(tmp, cf)
+                fetched = fetch_callee_text(gh, repo, fpath, sha)
+                write_public_cache(cf, fetched)
+                text = fetched
         except CalleeUnavailable as e:
             if e.kind == "bad_ref":
                 findings.append(f"BAD_REF {where}: {e}")
@@ -1437,9 +1445,9 @@ def cmd_calls(root, args):
             ak_f, ak_cannot = app_key_findings(where, uses, text, c, app_keys, load,
                                                (callee_org == caller_org) if caller_org else None)
             findings.extend(ak_f + ak_cannot)
-        sec = c["secrets"]
-        required = [n for n, d in k["secrets"].items() if d.get("required")]
-        if sec == "inherit":
+        passed = c["passed"]
+        required = [n for n, d in k["declared"].items() if d.get("required")]
+        if passed == "inherit":
             if required and callee_org != caller_org:
                 if caller_org:
                     findings.append(f"INHERIT_CROSS_ORG {where}: `secrets: inherit` into {uses.split('@')[0]} crosses orgs and passes nothing; "
@@ -1448,11 +1456,11 @@ def cmd_calls(root, args):
                     findings.append(f"CANNOT-VERIFY {where}: caller org unknown, so `secrets: inherit` into "
                                     f"{uses.split('@')[0]} (requires {sorted(required)}) cannot be judged; pass --repo O/R")
             continue
-        given = {str(n).upper(): n for n in sec} if isinstance(sec, dict) else {}
-        decl = {n.upper() for n in k["secrets"]}
+        given = {str(n).upper(): n for n in passed} if isinstance(passed, dict) else {}
+        decl = {n.upper() for n in k["declared"]}
         for up, n in given.items():
             if up not in decl:
-                findings.append(f"UNKNOWN_SECRET {where}: secrets.{n} is not declared by {uses.split('@')[0]} (declares {sorted(k['secrets'])})")
+                findings.append(f"UNKNOWN_SECRET {where}: secrets.{n} is not declared by {uses.split('@')[0]} (declares {sorted(k['declared'])})")
         for n in required:
             if n.upper() not in given:
                 findings.append(f"MISSING_SECRET {where}: required secret '{n}' is not passed to {uses.split('@')[0]} (and not inherited within one org)")
@@ -1735,16 +1743,17 @@ def job_runner_facts(job):
             "id_compare": bool(load and ID_RE.search(runs, load.end()))}
 
 
-def check_runners_waiver(i, wv):
-    where = wv.get("job") if isinstance(wv, dict) and isinstance(wv.get("job"), str) else f"runners.waivers[{i}]"
+def check_runners_waiver(i, wv, codes=None, section="runners"):
+    codes = RUNNERS_CODES if codes is None else codes
+    where = wv.get("job") if isinstance(wv, dict) and isinstance(wv.get("job"), str) else f"{section}.waivers[{i}]"
     if not isinstance(wv, dict):
         return where, "waiver must be an object"
     if set(wv) - {"job", "code", "reason"}:
         return where, f"unknown waiver key(s) {sorted(set(wv) - {'job', 'code', 'reason'})}"
     if not (isinstance(wv.get("job"), str) and re.fullmatch(r"[^:\s]+:[^:\s]+", wv["job"])):
         return where, "job must be '<workflow file>:<job id>'"
-    if wv.get("code") not in RUNNERS_CODES:
-        return where, f"code must be one of {sorted(RUNNERS_CODES)}"
+    if wv.get("code") not in codes:
+        return where, f"code must be one of {sorted(codes)}"
     if len(str(wv.get("reason", "")).strip()) < MIN_REASON:
         return where, f"reason needs at least {MIN_REASON} characters"
     return None
@@ -1810,6 +1819,159 @@ def cmd_runners(root, cfg, args):
     return finish([], ["WARN " + ln for ln in lines], summary, notes, examined=examined, what="jobs")
 
 
+# ---------------------------------------------------------------- caches (F-054)
+
+CACHES_CODES = {"PUBLISH_CACHE", "UNRESOLVED"}
+TAG_RELEASE_RE = re.compile(r"\bgit\s+tag\b|\bgit\s+push\b[^\n]*--tags|\bgit\s+push\b[^\n]*refs/tags/|\bgh\s+release\s+create\b")
+TAG_RELEASE_ACTIONS = ("softprops/action-gh-release", "ncipollo/release-action", "actions/create-release",
+                       "marvinpinto/action-automatic-releases")
+DOCKER_PUSH_RE = re.compile(r"\bdocker\s+push\b|\bdocker\s+(?:buildx\s+)?build\b[^\n]*--push\b")
+GCLOUD_DEPLOY_RE = re.compile(r"\bgcloud\s+(?:run\s+deploy|run\s+services\s+update|deploy|app\s+deploy|functions\s+deploy)\b")
+CACHE_ACTIONS = ("actions/cache@", "actions/cache/restore@")
+GHA_CACHE_RE = re.compile(r"--cache-from[ =]\S*type=gha")
+
+
+def validate_caches_config(cfg):
+    r = cfg.get("caches", {})
+    if not isinstance(r, dict) or set(r) - {"enforce", "waivers"} or not isinstance(r.get("enforce", False), bool):
+        return ["caches must be an object with keys 'enforce' (boolean) and 'waivers' (list)"]
+    if not isinstance(r.get("waivers", []), list):
+        return ["caches.waivers must be a list"]
+    return []
+
+
+def job_write_scopes(job, doc):
+    """Set of permission scopes the job holds at `write`. Job-level permissions win; absent, the workflow's."""
+    perms = job["permissions"] if "permissions" in job else doc.get("permissions")
+    if perms == "write-all":
+        return {"*"}
+    if isinstance(perms, dict):
+        return {str(k) for k, v in perms.items() if str(v) == "write"}
+    return set()
+
+
+def is_publish_job(job, doc):
+    """Owner's definition (2026-12-10): id-token or packages write; contents write plus a tag/release step;
+    or a step that pushes a docker image or runs a gcloud deploy."""
+    w = job_write_scopes(job, doc)
+    allw = "*" in w
+    if allw or w & {"id-token", "packages"}:
+        return True
+    uses = [str(st.get("uses", "")) for st in steps_of(job)]
+    runs = "\n".join(st["run"] for st in steps_of(job) if isinstance(st.get("run"), str))
+    if (allw or "contents" in w) and (TAG_RELEASE_RE.search(runs) or any(u.startswith(TAG_RELEASE_ACTIONS) for u in uses)):
+        return True
+    if DOCKER_PUSH_RE.search(runs) or GCLOUD_DEPLOY_RE.search(runs):
+        return True
+    for st in steps_of(job):
+        if str(st.get("uses", "")).startswith("docker/build-push-action@") and isinstance(st.get("with"), dict):
+            if str(st["with"].get("push", "")).lower() != "false" and st["with"].get("push") is not None:
+                return True
+    return False
+
+
+def _action_major(use):
+    m = re.search(r"@v(\d+)", use)
+    return int(m.group(1)) if m else None  # None: a SHA pin, version unknown
+
+
+def _cache_val(v):
+    """'off' | 'on' | 'unresolved' for a `cache:`-style input value (None = absent)."""
+    if v is None:
+        return "absent"
+    s = str(v).strip().lower()
+    if "${{" in s:
+        return "unresolved"
+    return "off" if s in ("", "false") else "on"
+
+
+def job_cache_facts(job):
+    """(restoring: [description], unresolved: [description]) for one job's steps."""
+    on, unres = [], []
+    for st in steps_of(job):
+        use = str(st.get("uses", ""))
+        w = st.get("with") if isinstance(st.get("with"), dict) else {}
+        if use.startswith(CACHE_ACTIONS):
+            on.append(use.split("@")[0])
+            continue
+        # bake-action has no cache-from input (its cache comes from `set:` or the bake file): not detected
+        if use.startswith("docker/build-push-action@"):
+            cf = w.get("cache-from")
+            # Expression first: `${{ inputs.x && 'type=gha' || '' }}` is decided at run time.
+            if cf is not None and "${{" in str(cf):
+                unres.append(f"{use.split('@')[0]} cache-from is an expression")
+            elif cf is not None and "type=gha" in str(cf):
+                on.append(f"{use.split('@')[0]} cache-from type=gha")
+        if isinstance(st.get("run"), str) and GHA_CACHE_RE.search(st["run"]):
+            on.append("docker build --cache-from type=gha")
+        name = use.split("@")[0]
+        if name == "actions/setup-go":
+            state = _cache_val(w.get("cache"))
+            state = "on" if state == "absent" else state  # setup-go caches by default since v4
+            if _action_major(use) is not None and _action_major(use) < 4:
+                state = "off" if _cache_val(w.get("cache")) == "absent" else state
+        elif name in ("actions/setup-python", "actions/setup-node"):
+            state = _cache_val(w.get("cache"))
+            if name == "actions/setup-node" and state in ("absent", "off"):
+                pmc = _cache_val(w.get("package-manager-cache"))
+                major = _action_major(use)
+                if pmc == "unresolved":
+                    state = "unresolved"
+                elif pmc != "off" and (major is None or major >= 5):
+                    state = "on"  # v5+: package-manager-cache defaults to true (auto-caches when package.json names npm)
+        else:
+            continue
+        if state == "on":
+            on.append(f"{name} cache")
+        elif state == "unresolved":
+            unres.append(f"{name} cache is an expression")
+    return on, unres
+
+
+def check_caches_waiver(i, wv):
+    return check_runners_waiver(i, wv, CACHES_CODES, "caches")
+
+
+def caches_findings(wfs, cfg):
+    """(findings, jobs examined). Each finding is (code, 'file:job', message)."""
+    out, examined, waived = [], 0, set()
+    for i, wv in enumerate(cfg.get("caches", {}).get("waivers", [])):
+        bad = check_caches_waiver(i, wv)
+        if bad:
+            out.append(("WAIVER_INVALID", bad[0], bad[1]))
+        else:
+            waived.add((wv["job"], wv["code"]))
+    for w in wfs:
+        examined += len(w["jobs"])
+        for jid, job in w["jobs"].items():
+            if not isinstance(job, dict) or "uses" in job:  # reusable-workflow call: the callee is checked
+                continue
+            if not is_publish_job(job, w["doc"]):
+                continue
+            on, unres = job_cache_facts(job)
+            where = f"{w['name']}:{jid}"
+            if on:
+                out.append(("PUBLISH_CACHE", where, f"publish/deploy job restores a build cache ({', '.join(on)}); "
+                            "a poisoned entry would feed the release; disable the cache here or waive with a reason"))
+            if unres:
+                out.append(("UNRESOLVED", where, f"{'; '.join(unres)}; the checker cannot resolve it statically"))
+    return [x for x in out if (x[1], x[0]) not in waived], examined
+
+
+def cmd_caches(root, cfg, args):
+    errors = validate_caches_config(cfg)
+    if errors:
+        raise Fatal("; ".join(errors))
+    wfs = load_workflows(root)
+    found, examined = caches_findings(wfs, cfg)
+    lines = [f"{code} {where}: {msg}" for code, where, msg in found]
+    summary = f"caches: examined {examined} jobs in {len(wfs)} workflows, {len(found)} findings"
+    if cfg.get("caches", {}).get("enforce", False):
+        return finish(lines, [], summary, examined=examined, what="jobs")
+    notes = ["caches is not enforced for this repo (set \"caches\": {\"enforce\": true} to fail on findings)"]
+    return finish([], ["WARN " + ln for ln in lines], summary, notes, examined=examined, what="jobs")
+
+
 # ---------------------------------------------------------------- output / CLI
 
 def finish(findings, warns, summary, notes=(), examined=1, what="uses: lines"):
@@ -1834,7 +1996,7 @@ def default_root():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="workflow-preflight", description=__doc__.split("\n")[0])
-    ap.add_argument("subcommand", choices=["lint", "parity", "refs", "calls", "dispatch-check", "triggers", "runners"])
+    ap.add_argument("subcommand", choices=["lint", "parity", "refs", "calls", "dispatch-check", "triggers", "runners", "caches"])
     ap.add_argument("workflow", nargs="?", help="dispatch-check: the workflow file name")
     ap.add_argument("--root")
     ap.add_argument("--config")
@@ -1865,7 +2027,7 @@ def main(argv=None):
             return cmd_calls(root, args)
         cfg = load_config(Path(args.config) if args.config else root / CONFIG_NAME)
         return {"lint": cmd_lint, "parity": cmd_parity, "triggers": cmd_triggers,
-                "runners": cmd_runners}[args.subcommand](root, cfg, args)
+                "runners": cmd_runners, "caches": cmd_caches}[args.subcommand](root, cfg, args)
     except Fatal as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
