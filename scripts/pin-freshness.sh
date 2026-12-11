@@ -11,8 +11,13 @@
 #   WARN: <pin> is behind <newest>
 #   skip: could not learn the newest tag (not evidence the pin is current)
 #
-# Newest tag, first source that answers: $PIN_NEWEST_TAG (tests), a sibling issuer checkout's
-# tags ($ISSUER_DIR), `gh api repos/$ISSUER_REPO/tags` (needs the developer's own credential).
+#   ok?:  <pin> matches the newest LOCAL tag (local, may be stale); no remote answered
+#
+# Newest tag, first source that answers: $PIN_NEWEST_TAG (tests), `gh api repos/$ISSUER_REPO/tags`
+# (the developer's own credential), `git ls-remote --tags origin` in a sibling issuer checkout
+# ($ISSUER_DIR), and last the checkout's LOCAL tags, which are as old as its last fetch: that answer
+# is labelled "local, may be stale" and never reads as a plain ok. These are git TAGS, not published
+# releases: a burned or draft tag still counts, so a WARN is advice to look, not an order.
 #
 # Usage: pin-freshness.sh [check|selftest]
 set -euo pipefail
@@ -22,37 +27,50 @@ CONTRACT="${CONTRACT:-$repo_root/cmd/realm-id/ISSUER_CONTRACT}"
 ISSUER_DIR="${ISSUER_DIR:-$repo_root/../issuer}"
 ISSUER_REPO="${ISSUER_REPO:-Realm-ID/issuer}"
 
+# Prints "<tag> <source>" (empty when nothing answers). Remote answers come first: a local clone's
+# tags are only as fresh as its last fetch, so they are the LAST resort and say so.
 newest_tag() {
   if [ -n "${PIN_NEWEST_TAG:-}" ]; then
-    echo "$PIN_NEWEST_TAG"
+    echo "$PIN_NEWEST_TAG env"
     return 0
   fi
   local t=""
-  if [ -d "$ISSUER_DIR/.git" ] || [ -f "$ISSUER_DIR/.git" ]; then
-    t="$(git -C "$ISSUER_DIR" tag --list 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null | sort -V | tail -1 || true)"
-  fi
-  if [ -z "$t" ] && command -v gh >/dev/null 2>&1; then
+  if command -v gh >/dev/null 2>&1; then
     t="$(gh api "repos/$ISSUER_REPO/tags" --paginate --jq '.[].name' 2>/dev/null \
       | /usr/bin/grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
+    if [ -n "$t" ]; then echo "$t gh"; return 0; fi
   fi
-  echo "$t"
+  if [ -d "$ISSUER_DIR/.git" ] || [ -f "$ISSUER_DIR/.git" ]; then
+    t="$(git -C "$ISSUER_DIR" ls-remote --tags origin 2>/dev/null \
+      | sed -n 's|.*refs/tags/||p' | /usr/bin/grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
+    if [ -n "$t" ]; then echo "$t ls-remote"; return 0; fi
+    t="$(git -C "$ISSUER_DIR" tag --list 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null | sort -V | tail -1 || true)"
+    if [ -n "$t" ]; then echo "$t local"; return 0; fi
+  fi
+  echo ""
 }
 
 check() {
   [ -f "$CONTRACT" ] || { echo "error: no contract file at $CONTRACT" >&2; return 2; }
-  local pin newest top
+  local pin newest top src ans
   pin="$(sed -n 's/^issuer_tag=//p' "$CONTRACT")"
   [ -n "$pin" ] || { echo "error: no issuer_tag in $CONTRACT" >&2; return 2; }
-  newest="$(newest_tag)"
+  ans="$(newest_tag)"
+  newest="${ans%% *}"
+  src="${ans#* }"
   if [ -z "$newest" ]; then
     echo "skip: could not learn the newest issuer tag (no checkout at $ISSUER_DIR, gh unavailable); the pin $pin is UNVERIFIED as current"
     return 0
   fi
   top="$(printf '%s\n%s\n' "$pin" "$newest" | sort -V | tail -1)"
   if [ "$top" = "$pin" ]; then
-    echo "ok: $pin is the newest issuer tag (examined newest=$newest)"
+    if [ "$src" = local ]; then
+      echo "ok?: $pin matches the newest LOCAL tag $newest in $ISSUER_DIR, which is as old as its last fetch (local, may be stale); no remote answered"
+    else
+      echo "ok: $pin is the newest issuer tag (examined newest=$newest via $src)"
+    fi
   else
-    echo "WARN: vendored issuer spec $pin is behind the newest issuer tag $newest; re-vendoring is a decision (scripts/revendor-spec.sh <tag>, and the BFF pin must match)"
+    echo "WARN: vendored issuer spec $pin is behind the newest issuer tag $newest (via $src); re-vendoring is a decision (scripts/revendor-spec.sh <tag>, and the BFF pin must match)"
   fi
 }
 
@@ -72,6 +90,11 @@ selftest() {
   # No source answers: a skip, never a false "ok".
   out="$(CONTRACT="$d/c" ISSUER_DIR="$d/none" PATH="/usr/bin:/bin" check)"
   case "$out" in skip:*) echo "ok - no source is a skip, not ok" ;; *) echo "not ok - no source: $out"; fail=1 ;; esac
+  # A stale local clone must not read as a plain ok: a local-only answer is labelled.
+  git init -q "$d/iss" && git -C "$d/iss" -c user.email=a@b -c user.name=t commit -q --allow-empty -m x && git -C "$d/iss" tag -a -m x v0.154.0
+  printf 'issuer_tag=v0.154.0\n' > "$d/c"
+  out="$(CONTRACT="$d/c" ISSUER_DIR="$d/iss" PATH="/usr/bin:/bin" check)"
+  case "$out" in ok\?:*"local, may be stale"*) echo "ok - local-only tags are labelled stale" ;; *) echo "not ok - local-only: $out"; fail=1 ;; esac
   rc=0; CONTRACT="$d/missing" check >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] && echo "ok - missing contract is exit 2" || { echo "not ok - missing contract rc=$rc"; fail=1; }
   return "$fail"

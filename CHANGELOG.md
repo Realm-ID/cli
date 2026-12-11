@@ -3,6 +3,12 @@
 Release notes for consumers of the binary. **WHAT shipped** lives here, the
 **WHY** lives in `DECISIONS.md`, and open work lives in `TODO.md`.
 
+## Unreleased
+
+### Fixed
+
+- **A step-up that needs a second factor you do not have now says so, instead of asking for a code.** When a gated command, or `config set tenant`, answers `412 mfa_registration_required`, the CLI no longer prompts for a TOTP code or calls `/auth/mfa/verify` (the token on that answer is enrol-only and cannot answer it). It prints the server's body plus `enrol one in the console, then retry` on stderr and exits 1, with or without a challenge token in the answer. Nothing is retried and `config set tenant` leaves the pinned workspace unchanged.
+
 ## v0.10.0 — setup action drops its unused `provider` input; README lists every verb (2026-12-06)
 
 ### Removed

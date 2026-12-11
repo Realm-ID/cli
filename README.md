@@ -268,7 +268,9 @@ any session. A `412` step-up on a mutation takes `--totp CODE` (or a hidden prom
 verifies it at `/auth/mfa/verify` and retries the same request; off a terminal with no code the
 exit is 3. The verify REPLACES the session: the BFF mints a new `session_token` and deletes the old
 one, so the CLI adopts the verify body's `session_token` (saved to config for an `auth login`
-session) and the retry carries THAT token. [R41 amendment, owner 2026-10-30; BUILT. A
+session) and the retry carries THAT token. If the person has no second factor enrolled the answer is
+`412 mfa_registration_required`: the CLI does not prompt, verify or retry; it prints the body and
+"enrol one in the console, then retry" on stderr and exits 1 (the same for `config set tenant`). [R41 amendment, owner 2026-10-30; BUILT. A
 `REALM_ID_API_KEY` key session is never written to config.]
 
 **Federation bindings (from issuer v0.153.0).** From issuer v0.153.0, `federation-bindings create` and

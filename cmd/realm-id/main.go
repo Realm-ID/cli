@@ -556,6 +556,9 @@ func pinTenantStepUp(cfg *Config, tenantID, totp string) int {
 		return fail(err)
 	}
 	if st == http.StatusPreconditionFailed {
+		if noSecondFactor(raw) {
+			return exitErr
+		}
 		if tok := challengeToken(raw); tok != "" {
 			if abort := verifyStepUp(cfg, tok, totp); abort >= 0 {
 				return abort

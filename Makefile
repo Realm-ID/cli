@@ -90,9 +90,11 @@ release-check:
 		exit 2; \
 	fi
 	./scripts/changelog-hygiene.sh tag "v$(VERSION)"
+	./scripts/pin-freshness.sh check
 
-# WARN-only freshness check for the vendored issuer spec pin (needs a sibling issuer checkout or gh).
-# Not part of `check`: it reads the network and must never gate a push.
+# WARN-only freshness check for the vendored issuer spec pin (needs gh or a sibling issuer checkout;
+# prints its own `skip:` reason otherwise). Run by `release-check` so every release sees the drift;
+# not part of `check`: it reads the network and must never gate a push.
 pin-freshness:
 	./scripts/pin-freshness.sh check
 

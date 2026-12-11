@@ -283,6 +283,27 @@ func TestStepUp_412WithNoCodeOffTTYIsIncompleteExitThree(t *testing.T) {
 // A person with no second factor answers the gated call with 412 mfa_registration_required and an
 // ENROLL-scoped token. That token cannot answer /auth/mfa/verify and there is no code to type, so the
 // CLI must say "enrol first" and stop: no verify call, no retry, no prompt.
+func TestStepUp_412MfaRegistrationRequiredWithoutTokenStillSaysEnrol(t *testing.T) {
+	f := newBFF(t, func(w http.ResponseWriter, r recReq) {
+		if strings.HasSuffix(r.Path, "/user-api-keys") && r.Method == "POST" {
+			reply(w, 412, `{"error":{"code":"mfa_registration_required","message":"enroll"},"methods":["totp"]}`)
+			return
+		}
+		reply(w, 200, `{}`)
+	})
+	_, stderr, code := runCLI(t, "user-api-keys", "create", "--tenant", "t1", "--label", "ci",
+		"--permissions", "a:b", "--totp", "123456")
+	if code != exitErr {
+		t.Fatalf("exit = %d, want %d\n%s", code, exitErr, stderr)
+	}
+	if n := len(f.find("POST", "/auth/mfa/verify")); n != 0 {
+		t.Errorf("%d mfa/verify calls, want none", n)
+	}
+	if !strings.Contains(stderr, "no second factor") || !strings.Contains(stderr, "console") {
+		t.Errorf("stderr should tell the user to enrol in the console:\n%s", stderr)
+	}
+}
+
 func TestStepUp_412MfaRegistrationRequiredIsNotATotpChallenge(t *testing.T) {
 	f := newBFF(t, func(w http.ResponseWriter, r recReq) {
 		if strings.HasSuffix(r.Path, "/user-api-keys") && r.Method == "POST" {

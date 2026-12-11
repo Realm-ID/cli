@@ -5,6 +5,11 @@
 
 ## Later / demand-driven
 
+- **Enrol a second factor from the CLI** (surfaced 2026-12-11 by the `mfa_registration_required` fix).
+  Today a person with no second factor is told to enrol in the console, then retry. The BFF relays
+  the issuer's ENROLL-scoped token (issuer v0.150.0) so an in-CLI TOTP enrolment is possible, but it
+  is a feature (new verb, QR/secret display, a confirm step) and is not built.
+
 - **Acting MCP server** (owner, 2026-10-27, R42). Deferred out of the split-signing delivery.
   When built, it is a thin wrapper over the CLI binary (`realm-id … --json`), so it inherits
   every CLI rule (R40 `needs_human`, R41 MFA prompts, capped keys). Rulings: root

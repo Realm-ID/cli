@@ -279,6 +279,19 @@ func verifyStepUp(cfg *Config, tok, totp string) (abort int) {
 	return -1
 }
 
+// noSecondFactor reports (and explains on stderr) a 412 mfa_registration_required body: the person
+// has no second factor. The token on that 412, when there is one, is ENROLL-scoped: it cannot answer
+// /auth/mfa/verify and there is no code to ask for, so the caller must stop, not prompt. Checked
+// before the token test because the BFF may relay the body with no token at all.
+func noSecondFactor(raw []byte) bool {
+	if errorCode(raw) != "mfa_registration_required" {
+		return false
+	}
+	fmt.Fprintln(os.Stderr, strings.TrimSpace(string(raw)))
+	fmt.Fprintln(os.Stderr, "error: this operation needs a second factor and this account has no second factor enrolled; enrol one in the console, then retry")
+	return true
+}
+
 // stepUpCall sends a mutation and, on a 412 step-up, verifies a TOTP code (from --totp, else a
 // prompt on a terminal) and retries the SAME request once (R40/R41). abort >= 0 means stop with
 // that exit code (already reported).
@@ -290,16 +303,12 @@ func stepUpCall(cfg *Config, method, path string, body any, totp string) (status
 	if st != http.StatusPreconditionFailed {
 		return st, raw, -1
 	}
+	if noSecondFactor(raw) {
+		return 0, nil, exitErr
+	}
 	tok := challengeToken(raw)
 	if tok == "" {
 		return st, raw, -1
-	}
-	if errorCode(raw) == "mfa_registration_required" {
-		// The person has no second factor. The token on this 412 is ENROLL-scoped: it cannot
-		// answer /auth/mfa/verify, and there is no code to ask for. Stop and say how to proceed.
-		fmt.Fprintln(os.Stderr, strings.TrimSpace(string(raw)))
-		fmt.Fprintln(os.Stderr, "error: this operation needs a second factor and this account has no second factor enrolled; enrol one in the console, then retry")
-		return 0, nil, exitErr
 	}
 	if abort := verifyStepUp(cfg, tok, totp); abort >= 0 {
 		return 0, nil, abort

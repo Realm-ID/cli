@@ -64,14 +64,14 @@ context.
 
 Two items from the 2026-12-11 triage.
 
-**Pin freshness (cli-3).** `scripts/pin-freshness.sh` compares `issuer_tag` in `cmd/realm-id/ISSUER_CONTRACT` with the newest issuer release tag (sibling checkout, else `gh api`) and prints `WARN` when behind, `skip` when no source answers (never a false "ok"). It always exits 0: a lagging pin is a decision, a silent one is the defect. Run it with `make pin-freshness`; its self-test is in `make self-test`. It is not in `make check`, because it reads the network and `preflight-parity` ties `check` to CI. Today it reports v0.154.0 vs newest v0.158.3. Re-vendoring was NOT done: it changes the command tree and must match the BFF pin, so it is a separate owner decision.
+**Pin freshness (cli-3).** `scripts/pin-freshness.sh` compares `issuer_tag` in `cmd/realm-id/ISSUER_CONTRACT` with the newest issuer release tag (sibling checkout, else `gh api`) and prints `WARN` when behind, `skip` when no source answers (never a false "ok"). It always exits 0: a lagging pin is a decision, a silent one is the defect. Run it with `make pin-freshness`; its self-test is in `make self-test`; `make release-check` runs it too, so every release prints the drift. It is not in `make check`, because it reads the network and `preflight-parity` ties `check` to CI. Review fixes: remote sources (gh, then `git ls-remote`) are tried before a sibling clone's local tags, and a local-only answer prints `ok?: ... (local, may be stale)`, never a plain ok. It compares git TAGS, not published releases, so a burned or draft tag can raise a WARN (advice to look). Not scheduled in CI: a scheduled nudge would belong to a shared job across cli and the BFF (triage api-13), not to this repo alone. Today it reports v0.154.0 vs newest v0.158.3. Re-vendoring was NOT done: it changes the command tree and must match the BFF pin, so it is a separate owner decision.
 
 **Step-up cannot enrol (cli-7), RCA.**
 - Symptom: an administrator with no second factor, on a gated call, was asked for a TOTP code they could not have, then got a failed verify.
 - Root cause: `stepUpCall` treated every 412 carrying `mfa_challenge_token` as a TOTP challenge. For `mfa_registration_required` the BFF relays the issuer's ENROLL-scoped token (issuer v0.150.0), which cannot answer `/auth/mfa/verify`.
 - Why it wasn't caught: the CLI tests only used a `step_up_required` 412; the enroll shape was never exercised.
-- Fix: `stepUpCall` checks `errorCode(raw) == "mfa_registration_required"` first, prints the body and an "enrol in the console, then retry" line, exits 1, sends no verify and no retry. Test: `TestStepUp_412MfaRegistrationRequiredIsNotATotpChallenge`.
-- Prevention: that test pins the enroll shape. In-CLI TOTP enrolment is a feature, not built here.
+- Fix: `noSecondFactor` (step_up.go) checks `errorCode(raw) == "mfa_registration_required"` before the token test, prints the body and an "enrol in the console, then retry" line, exits 1, sends no verify and no retry. Used by `stepUpCall` AND `pinTenantStepUp` (`config set tenant`, the sibling path with the same bug), and it covers a body with no token. Tests: `TestStepUp_412MfaRegistrationRequiredIsNotATotpChallenge`, `...WithoutTokenStillSaysEnrol`, `TestConfigSetTenant_MfaRegistrationRequiredIsNotATotpChallenge`. README and CHANGELOG Unreleased updated.
+- Prevention: those tests pin the enroll shape on both paths. In-CLI TOTP enrolment is a feature, not built here; tracked in `BACKLOG.md`.
 
 ## 2026-12-11 — Release is a DRAFT until its pin is on main (RCA)
 

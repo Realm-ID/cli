@@ -397,6 +397,46 @@ func TestConfigSetTenant_FailedSwitchNotPersisted(t *testing.T) {
 	}
 }
 
+// TestConfigSetTenant_MfaRegistrationRequiredIsNotATotpChallenge: a switch into an MFA-required
+// workspace by a person with no second factor answers 412 mfa_registration_required with an
+// ENROLL-scoped token. That token cannot answer /auth/mfa/verify, so the CLI must say "enrol
+// first": no verify call, no tenant persisted. Same rule as stepUpCall, with or without a token.
+func TestConfigSetTenant_MfaRegistrationRequiredIsNotATotpChallenge(t *testing.T) {
+	for name, body := range map[string]string{
+		"with token": `{"error":{"code":"mfa_registration_required","message":"enroll"},"mfa_challenge_token":"enroll-tok","methods":["totp"]}`,
+		"no token":   `{"error":{"code":"mfa_registration_required","message":"enroll"},"methods":["totp"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			verifies := 0
+			mux := http.NewServeMux()
+			mux.HandleFunc("/switch-tenant", func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, body)
+			})
+			mux.HandleFunc("/auth/mfa/verify", func(w http.ResponseWriter, _ *http.Request) {
+				verifies++
+				_, _ = io.WriteString(w, `{}`)
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			t.Setenv("REALM_ID_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+			t.Setenv("REALM_ID_BFF", srv.URL)
+			if err := saveConfig(&Config{SessionToken: "sess_xyz", Tenant: "t-old"}); err != nil {
+				t.Fatalf("seed config: %v", err)
+			}
+			if code := cmdConfig([]string{"set", "tenant", "t-mfa", "--totp", "123456"}); code != exitErr {
+				t.Fatalf("exit = %d, want %d", code, exitErr)
+			}
+			if verifies != 0 {
+				t.Errorf("%d mfa/verify calls, want none", verifies)
+			}
+			if saved, _ := loadConfig(); saved.Tenant != "t-old" {
+				t.Errorf("tenant = %q, want t-old unchanged", saved.Tenant)
+			}
+		})
+	}
+}
+
 func TestExitForStatus(t *testing.T) {
 	cases := map[int]int{
 		200:                            exitOK,
