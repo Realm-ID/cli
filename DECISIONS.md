@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-49 entries. Newest first.
+50 entries. Newest first.
 
+- [2026-12-11 — Pin freshness WARN; step-up stops on mfa_registration_required (RCA)](#2026-12-11--pin-freshness-warn-step-up-stops-on-mfa_registration_required-rca)
 - [2026-12-11 — Release is a DRAFT until its pin is on main (RCA)](#2026-12-11--release-is-a-draft-until-its-pin-is-on-main-rca)
 - [2026-12-10 — Adopt reusable-workflows v6.9.0 (F-052..F-055): re-vendor preflight, enforce the caches check](#2026-12-10--adopt-reusable-workflows-v690-f-052f-055-re-vendor-preflight-enforce-the-caches-check)
 - [2026-12-06 — Setup action drops the unused provider input; README verb coverage is tested](#2026-12-06--setup-action-drops-the-unused-provider-input-readme-verb-coverage-is-tested)
@@ -58,6 +59,19 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-11 — Pin freshness WARN; step-up stops on mfa_registration_required (RCA)
+
+Two items from the 2026-12-11 triage.
+
+**Pin freshness (cli-3).** `scripts/pin-freshness.sh` compares `issuer_tag` in `cmd/realm-id/ISSUER_CONTRACT` with the newest issuer release tag (sibling checkout, else `gh api`) and prints `WARN` when behind, `skip` when no source answers (never a false "ok"). It always exits 0: a lagging pin is a decision, a silent one is the defect. Run it with `make pin-freshness`; its self-test is in `make self-test`. It is not in `make check`, because it reads the network and `preflight-parity` ties `check` to CI. Today it reports v0.154.0 vs newest v0.158.3. Re-vendoring was NOT done: it changes the command tree and must match the BFF pin, so it is a separate owner decision.
+
+**Step-up cannot enrol (cli-7), RCA.**
+- Symptom: an administrator with no second factor, on a gated call, was asked for a TOTP code they could not have, then got a failed verify.
+- Root cause: `stepUpCall` treated every 412 carrying `mfa_challenge_token` as a TOTP challenge. For `mfa_registration_required` the BFF relays the issuer's ENROLL-scoped token (issuer v0.150.0), which cannot answer `/auth/mfa/verify`.
+- Why it wasn't caught: the CLI tests only used a `step_up_required` 412; the enroll shape was never exercised.
+- Fix: `stepUpCall` checks `errorCode(raw) == "mfa_registration_required"` first, prints the body and an "enrol in the console, then retry" line, exits 1, sends no verify and no retry. Test: `TestStepUp_412MfaRegistrationRequiredIsNotATotpChallenge`.
+- Prevention: that test pins the enroll shape. In-CLI TOTP enrolment is a feature, not built here.
 
 ## 2026-12-11 — Release is a DRAFT until its pin is on main (RCA)
 

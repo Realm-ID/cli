@@ -309,3 +309,31 @@ clean 2026-07-28 and the item was removed; this line goes at the next sweep.)*
 > **CLOSED 2026-12-11.** goreleaser now creates the release as a draft, the `pin` job pushes with a bounded retry, and a `publish` job publishes the draft only after the pin succeeded; guarded by `scripts/test_release_workflow.py`. See `DECISIONS.md` 2026-12-11. Original item, verbatim:
 
 - [ ] `.github/workflows/release.yml` (`pin` job): the pin commit is pushed to `main` AFTER goreleaser has published the release. If that push fails, the release has no pin, so `setup/` and `install.sh` refuse it while `latest` already points at it, and nothing retries or alerts. Write the pin before publishing (draft release, pin on main, then publish), or fail the job loudly and retry the push.
+
+## Vendored spec pin freshness warning
+
+> **CLOSED 2026-12-11.** `scripts/pin-freshness.sh` (`make pin-freshness`, self-tested in `make self-test`) WARNs, never fails, when `ISSUER_CONTRACT`'s `issuer_tag` is behind the issuer's newest tag. A re-vendor itself stays a separate decision. See `DECISIONS.md` 2026-12-11. Original entry:
+
+- [ ] **The vendored spec pin is verified REAL and CONSISTENT, never CURRENT —
+      and it is drifting right now.** ⚠️ **RE-SCOPED 2026-09-18.** The
+      mechanism half of this item SHIPPED: `scripts/revendor-spec.sh` and
+      `cmd/realm-id/spec_contract_test.go` both exist on `cli/main`, so the vendor
+      is now pinned to an issuer RELEASE TAG with an `ISSUER_CONTRACT` pin and a
+      contract test — no more `//go:generate cp` out of a sibling working tree.
+      **What is still missing is the FRESHNESS check**, and it is not hypothetical:
+      the root `scripts/issuer-pin-parity.py` verifies the pin is real and
+      self-consistent but has no notion of *newest* (re-checked 2026-10-17: no
+      newest/behind/WARN logic in it). The pin drifted to `v0.121.1` against an
+      issuer at `v0.125.0` once with nothing reporting it; as of 2026-10-17 it was
+      re-pinned by hand to `v0.137.0` (`129f7e1`), current — by hand, not by a check.
+      Add a WARN (not a hard fail — a lagging pin is a decision, a silent one is
+      not) when the pinned tag is behind the issuer's newest.
+      ⚠️ **Note the shipped binary predates all of this**: `cli` is tagged
+      `v0.3.7` and `main` is 8 commits ahead, so the revendor machinery is
+      FIXED-ON-MAIN-BUT-UNRELEASED. Do not read it as live.
+
+## Step-up flow and `mfa_registration_required`
+
+> **CLOSED 2026-12-11.** `stepUpCall` (`cmd/realm-id/step_up.go`) now branches on `mfa_registration_required`: no TOTP prompt, no verify, a message to enrol in the console. In-CLI enrolment is NOT built. See `DECISIONS.md` 2026-12-11. Original entry:
+
+- [ ] `cli/cmd/realm-id/step_up.go` — the step-up flow cannot enrol: `stepUpCall` treats any 412 with a token as a TOTP challenge and never branches on `mfa_registration_required`, so an administrator with no second factor is asked for a code they cannot have; enrol via the console first (opened 2026-11-14, doc-review 3 finding 4).

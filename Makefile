@@ -91,6 +91,11 @@ release-check:
 	fi
 	./scripts/changelog-hygiene.sh tag "v$(VERSION)"
 
+# WARN-only freshness check for the vendored issuer spec pin (needs a sibling issuer checkout or gh).
+# Not part of `check`: it reads the network and must never gate a push.
+pin-freshness:
+	./scripts/pin-freshness.sh check
+
 install-hooks:
 	git config core.hooksPath .githooks
 	@echo "core.hooksPath -> .githooks (pre-push now runs 'make check')"
@@ -108,6 +113,7 @@ self-test:
 	./scripts/preflight-parity_test.sh
 	./scripts/revendor-spec.sh selftest
 	./scripts/setup-pin_test.sh
+	./scripts/pin-freshness.sh selftest
 	python3 scripts/test_workflow_preflight.py
 	python3 scripts/test_todo_hygiene.py
 	python3 scripts/test_release_workflow.py

@@ -80,23 +80,6 @@ warning against concurrent `auth login`); these are the code fixes.
 > delete it — a stale "nothing here" is worse than no banner, because it is
 > believed.
 
-- [ ] **The vendored spec pin is verified REAL and CONSISTENT, never CURRENT —
-      and it is drifting right now.** ⚠️ **RE-SCOPED 2026-09-18.** The
-      mechanism half of this item SHIPPED: `scripts/revendor-spec.sh` and
-      `cmd/realm-id/spec_contract_test.go` both exist on `cli/main`, so the vendor
-      is now pinned to an issuer RELEASE TAG with an `ISSUER_CONTRACT` pin and a
-      contract test — no more `//go:generate cp` out of a sibling working tree.
-      **What is still missing is the FRESHNESS check**, and it is not hypothetical:
-      the root `scripts/issuer-pin-parity.py` verifies the pin is real and
-      self-consistent but has no notion of *newest* (re-checked 2026-10-17: no
-      newest/behind/WARN logic in it). The pin drifted to `v0.121.1` against an
-      issuer at `v0.125.0` once with nothing reporting it; as of 2026-10-17 it was
-      re-pinned by hand to `v0.137.0` (`129f7e1`), current — by hand, not by a check.
-      Add a WARN (not a hard fail — a lagging pin is a decision, a silent one is
-      not) when the pinned tag is behind the issuer's newest.
-      ⚠️ **Note the shipped binary predates all of this**: `cli` is tagged
-      `v0.3.7` and `main` is 8 commits ahead, so the revendor machinery is
-      FIXED-ON-MAIN-BUT-UNRELEASED. Do not read it as live.
 - [ ] `cmd/realm-id/spec.go` — Expose `realm-id messaging` (ADR-115). Owner ruling 2026-10-17: build it; the secret is read from stdin or an interactive prompt, never a flag; ships in the next cli release. Hidden via skipBFFOnly until then
 
 ## Tracked privately
@@ -104,6 +87,3 @@ warning against concurrent `auth login`); these are the code fixes.
 Some items for this repo are tracked in a private tracker.
 
 - [ ] `README.md`, `cmd/realm-id/*.go` comments and tests, `setup/examples/` — references to private ruling numbers point at material readers of this repo cannot see. Replace each with the rule it stands for.
-
-
-- [ ] `cli/cmd/realm-id/step_up.go` — the step-up flow cannot enrol: `stepUpCall` treats any 412 with a token as a TOTP challenge and never branches on `mfa_registration_required`, so an administrator with no second factor is asked for a code they cannot have; enrol via the console first (opened 2026-11-14, doc-review 3 finding 4).

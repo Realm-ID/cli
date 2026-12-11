@@ -294,6 +294,13 @@ func stepUpCall(cfg *Config, method, path string, body any, totp string) (status
 	if tok == "" {
 		return st, raw, -1
 	}
+	if errorCode(raw) == "mfa_registration_required" {
+		// The person has no second factor. The token on this 412 is ENROLL-scoped: it cannot
+		// answer /auth/mfa/verify, and there is no code to ask for. Stop and say how to proceed.
+		fmt.Fprintln(os.Stderr, strings.TrimSpace(string(raw)))
+		fmt.Fprintln(os.Stderr, "error: this operation needs a second factor and this account has no second factor enrolled; enrol one in the console, then retry")
+		return 0, nil, exitErr
+	}
 	if abort := verifyStepUp(cfg, tok, totp); abort >= 0 {
 		return 0, nil, abort
 	}
