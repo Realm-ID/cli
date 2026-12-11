@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-48 entries. Newest first.
+49 entries. Newest first.
 
+- [2026-12-11 — Release is a DRAFT until its pin is on main (RCA)](#2026-12-11--release-is-a-draft-until-its-pin-is-on-main-rca)
 - [2026-12-10 — Adopt reusable-workflows v6.9.0 (F-052..F-055): re-vendor preflight, enforce the caches check](#2026-12-10--adopt-reusable-workflows-v690-f-052f-055-re-vendor-preflight-enforce-the-caches-check)
 - [2026-12-06 — Setup action drops the unused provider input; README verb coverage is tested](#2026-12-06--setup-action-drops-the-unused-provider-input-readme-verb-coverage-is-tested)
 - [2026-12-03 — Issuer v0.154.0 re-vendor exposes the ADR-126 passkey admin commands](#2026-12-03--issuer-v01540-re-vendor-exposes-the-adr-126-passkey-admin-commands)
@@ -57,6 +58,20 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-11 — Release is a DRAFT until its pin is on main (RCA)
+
+Release ordering: the release is DRAFT until its pin is on `main`.
+
+**Symptom.** `release.yml` pushed the pin commit (`setup/pins/<version>.sha256`) to `main` in the `pin` job, AFTER goreleaser had already published the release. A failed push left a public release (and `latest` pointing at it) with no pin: `setup/` refuses a version with no pin and the installer refuses it too. Nothing retried or alerted.
+
+**Root cause.** Publication and the pin were not ordered by intent: goreleaser published (`release.draft: false`) and the pin was a downstream job whose failure could not un-publish anything. The pin is `setup/pins/<ver>.sha256`, written by `setup/pin.sh` from the build's own `dist/checksums.txt`; `setup/verify.sh` (run by `setup/action.yml`) refuses a tarball whose sha256 is not in it.
+
+**Why it wasn't caught.** No test pinned the job ordering, and the push has always succeeded in practice (main rarely moves during a release), so the failure path never ran.
+
+**Fix.** `.goreleaser.yaml` creates the release as a draft. `pin` pushes with a bounded retry (max 3: on a non-fast-forward, fetch, rebase the pin commit, retry); a final failure is an `::error::` saying the release stays a DRAFT. A new `publish` job (`needs: [pin]`, default `success()`) runs `gh release edit "$TAG" --draft=false`, done by the pipeline, never by hand. `latest` resolves to published releases only, so a draft never becomes `latest`; the installer (served from the website repo, not here) was neither changed nor read.
+
+**Prevention.** `scripts/test_release_workflow.py` (in `make self-test`) asserts draft, pin-push-before-publish, publish gated on `pin` success without `always()`/`failure()`, bounded retry, and the publish job's `contents: write`. A failed run leaves an unpublished draft: fix the push and re-run; do not publish by hand.
 
 ## 2026-12-10 — Adopt reusable-workflows v6.9.0 (F-052..F-055): re-vendor preflight, enforce the caches check
 

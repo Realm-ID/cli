@@ -54,7 +54,9 @@ release:
   github:
     owner: Realm-ID
     name: cli
-  draft: false
+  # Created as a DRAFT: release.yml publishes it only after the pin commit is on main
+  # (the `publish` job). A public release without its pin is refused by setup/ and install.sh.
+  draft: true
   prerelease: auto
 
 # ---------------------------------------------------------------------------

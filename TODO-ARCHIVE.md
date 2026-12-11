@@ -303,3 +303,9 @@ clean 2026-07-28 and the item was removed; this line goes at the next sweep.)*
 
 - [ ] **`setup/action.yml`: the `provider` input and `INPUT_PROVIDER` env feed no command**. `auth workload` has no `--provider`; drop the input or give the flag a meaning, and fix the input's description.
 - [ ] **`README.md` / `cmd/realm-id/error-reference.md` do not list the new verbs**: `platform-keys revoke`, `--out`, `tenants set-owner|delete`, `user-api-keys update`. `cmd/realm-id/commands.go` `isPersonOnlyVerb` is a stopgap until person-only verbs are derived from the spec.
+
+## `release.yml` pin pushed after the release was published
+
+> **CLOSED 2026-12-11.** goreleaser now creates the release as a draft, the `pin` job pushes with a bounded retry, and a `publish` job publishes the draft only after the pin succeeded; guarded by `scripts/test_release_workflow.py`. See `DECISIONS.md` 2026-12-11. Original item, verbatim:
+
+- [ ] `.github/workflows/release.yml` (`pin` job): the pin commit is pushed to `main` AFTER goreleaser has published the release. If that push fails, the release has no pin, so `setup/` and `install.sh` refuse it while `latest` already points at it, and nothing retries or alerts. Write the pin before publishing (draft release, pin on main, then publish), or fail the job loudly and retry the push.
