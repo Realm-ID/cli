@@ -27,6 +27,17 @@ CONTRACT="${CONTRACT:-$repo_root/cmd/realm-id/ISSUER_CONTRACT}"
 ISSUER_DIR="${ISSUER_DIR:-$repo_root/../issuer}"
 ISSUER_REPO="${ISSUER_REPO:-Realm-ID/issuer}"
 
+# git against ANOTHER repo (a sibling checkout, a throwaway test repo). A pre-push hook exports
+# GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE and friends, which beat `-C`: left in place, a read would
+# answer from the repo being pushed and `init`/`commit`/`tag` would WRITE into it. Scrub every
+# local-env name per call. selftest below is a subshell with an EXIT trap, because a RETURN trap does
+# not fire when `set -e` aborts and leaked the temp dir.
+clean_git() {
+  local v vars=()
+  for v in $(git rev-parse --local-env-vars); do vars+=(-u "$v"); done
+  env "${vars[@]}" git "$@"
+}
+
 # Prints "<tag> <source>" (empty when nothing answers). Remote answers come first: a local clone's
 # tags are only as fresh as its last fetch, so they are the LAST resort and say so.
 newest_tag() {
@@ -41,10 +52,10 @@ newest_tag() {
     if [ -n "$t" ]; then echo "$t gh"; return 0; fi
   fi
   if [ -d "$ISSUER_DIR/.git" ] || [ -f "$ISSUER_DIR/.git" ]; then
-    t="$(git -C "$ISSUER_DIR" ls-remote --tags origin 2>/dev/null \
+    t="$(clean_git -C "$ISSUER_DIR" ls-remote --tags origin 2>/dev/null \
       | sed -n 's|.*refs/tags/||p' | /usr/bin/grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
     if [ -n "$t" ]; then echo "$t ls-remote"; return 0; fi
-    t="$(git -C "$ISSUER_DIR" tag --list 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null | sort -V | tail -1 || true)"
+    t="$(clean_git -C "$ISSUER_DIR" tag --list 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null | sort -V | tail -1 || true)"
     if [ -n "$t" ]; then echo "$t local"; return 0; fi
   fi
   echo ""
@@ -74,10 +85,11 @@ check() {
   fi
 }
 
-selftest() {
-  local d fail=0 out
+selftest() (
+  local d fail=0 out rc
+  mkdir -p "$repo_root/.scratch"
   d="$(mktemp -d "$repo_root/.scratch/pin-freshness.XXXXXX" 2>/dev/null || mktemp -d)"
-  trap 'rm -rf "$d"' RETURN
+  trap 'rm -rf "$d"' EXIT
   printf 'issuer_tag=v0.154.0\n' > "$d/c"
   out="$(CONTRACT="$d/c" PIN_NEWEST_TAG=v0.158.3 check)"
   case "$out" in WARN:*v0.158.3*) echo "ok - behind pin warns" ;; *) echo "not ok - behind pin: $out"; fail=1 ;; esac
@@ -91,14 +103,14 @@ selftest() {
   out="$(CONTRACT="$d/c" ISSUER_DIR="$d/none" PATH="/usr/bin:/bin" check)"
   case "$out" in skip:*) echo "ok - no source is a skip, not ok" ;; *) echo "not ok - no source: $out"; fail=1 ;; esac
   # A stale local clone must not read as a plain ok: a local-only answer is labelled.
-  git init -q "$d/iss" && git -C "$d/iss" -c user.email=a@b -c user.name=t commit -q --allow-empty -m x && git -C "$d/iss" tag -a -m x v0.154.0
+  clean_git init -q "$d/iss" && clean_git -C "$d/iss" -c user.email=a@b -c user.name=t commit -q --allow-empty -m x && clean_git -C "$d/iss" tag -a -m x v0.154.0
   printf 'issuer_tag=v0.154.0\n' > "$d/c"
   out="$(CONTRACT="$d/c" ISSUER_DIR="$d/iss" PATH="/usr/bin:/bin" check)"
   case "$out" in ok\?:*"local, may be stale"*) echo "ok - local-only tags are labelled stale" ;; *) echo "not ok - local-only: $out"; fail=1 ;; esac
   rc=0; CONTRACT="$d/missing" check >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] && echo "ok - missing contract is exit 2" || { echo "not ok - missing contract rc=$rc"; fail=1; }
   return "$fail"
-}
+)
 
 case "${1:-check}" in
   check) check ;;
