@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# VENDORED from claude-config skills/workflow-preflight @ 1e968c167055 — edit canonical, not this copy
+# VENDORED from claude-config skills/workflow-preflight @ 75ecc67b2274 — edit canonical, not this copy
 """workflow-preflight: stop GitHub Actions failures before push (`lint`, `parity`, `refs`, `calls`, `dispatch-check`, `triggers`).
 
 Canonical copy lives in claude-config `skills/workflow-preflight/scripts/`; repos carry a stamped
@@ -34,14 +34,22 @@ import sys
 import tempfile
 from pathlib import Path
 
+_here = str(Path(__file__).resolve().parent)
+if _here not in sys.path:
+    sys.path.insert(0, _here)
 try:
-    import yaml
-except ImportError:  # pragma: no cover - exercised only where PyYAML is absent
-    yaml = None
+    from command_calls import (Fatal, yaml, parse_workflow_text, SLUG_RE, repo_slug, GCLOUD_DEPLOY_RE)  # noqa: F401
+except ModuleNotFoundError as _e:
+    if _e.name != "command_calls":
+        raise
+    sys.stderr.write("error: command_calls.py is missing beside workflow_preflight.py; "
+                     "re-run vendor.sh, or copy command_calls.py beside it\n")
+    sys.exit(2)
 
 CONFIG_NAME = ".workflow-preflight.json"
 TOP_KEYS = {"tools", "toolchain", "toolchain_overrides", "local_gate", "parity_mode", "jobs", "refs", "network", "adopted",
-            "triggers", "runners", "caches", "trigger_waivers", "test_jobs", "contract_jobs", "self_callee", "app_keys"}
+            "triggers", "runners", "caches", "trigger_waivers", "test_jobs", "contract_jobs", "self_callee", "app_keys",
+            "rw_pins"}
 ENTRY_KEYS_LOCAL = {"local", "marker", "paths"}
 ENTRY_KEYS_WAIVER = {"waiver", "reason"}
 WAIVER_KINDS = {"ci-only", "opt-in-slow", "release-only"}
@@ -62,10 +70,6 @@ USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^\s'\"#]+)")
 KNOWN_TOOLS = {"actionlint", "shellcheck", "golangci-lint"}  # tools whose names can sit beside another's version
 VERSION_RE =re.compile(r"v?(\d+\.\d+\.\d+)")
 MARKER_PREFIX = "::preflight-step::"
-
-
-class Fatal(Exception):
-    """Usage / config / parse / cannot-verify: exit 2."""
 
 
 class NetworkUnavailable(Exception):
@@ -204,36 +208,111 @@ def validate_overrides(ov):
     return errors, no_reason
 
 
+RW_PINS_KEYS = {"groups", "holds", "ungrouped", "hardcoded"}
+RW_GROUP_KEYS = {"members", "reason", "min"}
+RW_HOLD_KEYS = {"member", "ref", "reason"}
+RW_GROUP_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def rw_member_normal(m):
+    """Normal form of a pin member (used to detect duplicates and to match refs), or None when it is malformed.
+    `file:` + the repo-relative path (a bare name is a workflow file); `rw:` + the lower-cased RW path."""
+    if not isinstance(m, str):
+        return None
+    if m.startswith("file:") and len(m) > 5:
+        v = m[5:]
+        return "file:" + (v if "/" in v else f".github/workflows/{v}")
+    if m.startswith("rw:") and len(m) > 3:
+        return "rw:" + m[3:].lower()
+    return None
+
+
+def validate_rw_pins(rw):
+    """Return (errors, no_reason) for the `rw_pins` config (shape rules: SKILL.md `lint` with `rw_pins`)."""
+    errors, no_reason = [], []
+    if not isinstance(rw, dict):
+        return ["rw_pins must be an object"], no_reason
+    bad = sorted(set(rw) - RW_PINS_KEYS)
+    if bad:
+        errors.append(f"rw_pins: unknown key(s) {bad}; allowed {sorted(RW_PINS_KEYS)}")
+    seen = {}  # normal form -> entry that first used it, across groups and (separately) holds
+
+    def check_member(entry, m, scope):
+        n = rw_member_normal(m)
+        if n is None:
+            errors.append(f"{entry}: member {m!r} must start with 'file:' or 'rw:' and have a value after it")
+            return
+        if (scope, n) in seen:
+            errors.append(f"{entry}: member {m!r} is already used by {seen[(scope, n)]} "
+                          f"(one member may appear once across all {scope})")
+        else:
+            seen[(scope, n)] = entry
+
+    def check_reason(entry, e, what):
+        if len(str(e.get("reason", "")).strip()) < MIN_REASON:
+            no_reason.append(f"NO_REASON {entry}: {what} needs a reason of at least {MIN_REASON} characters")
+
+    groups = rw.get("groups", {})
+    if not isinstance(groups, dict):
+        errors.append("rw_pins.groups must be an object keyed by group name")
+        groups = {}
+    for name, g in groups.items():
+        entry = f"rw_pins.groups['{name}']"
+        if not RW_GROUP_NAME_RE.fullmatch(name):
+            errors.append(f"{entry}: group name must match [A-Za-z0-9][A-Za-z0-9_.-]*")
+            continue
+        if name == "ungrouped":
+            errors.append(f"{entry}: 'ungrouped' is a reserved name")
+            continue
+        if not isinstance(g, dict):
+            errors.append(f"{entry}: must be an object")
+            continue
+        badk = sorted(set(g) - RW_GROUP_KEYS)
+        if badk:
+            errors.append(f"{entry}: unknown key(s) {badk}; allowed {sorted(RW_GROUP_KEYS)}")
+        members = g.get("members")
+        if not isinstance(members, list) or not members:
+            errors.append(f"{entry}: members must be a non-empty list")
+        else:
+            for m in members:
+                check_member(entry, m, "groups")
+        if "min" in g and not (isinstance(g["min"], str) and TAG_RE.fullmatch(g["min"])):
+            errors.append(f"{entry}: min {g['min']!r} must be an exact release tag vX.Y.Z")
+        check_reason(entry, g, "a pin group")
+    holds = rw.get("holds", [])
+    if not isinstance(holds, list):
+        errors.append("rw_pins.holds must be a list")
+        holds = []
+    for i, h in enumerate(holds):
+        entry = f"rw_pins.holds[{i}]"
+        if not isinstance(h, dict):
+            errors.append(f"{entry}: must be an object")
+            continue
+        if isinstance(h.get("member"), str):
+            entry += f" ({h['member']})"
+        badk = sorted(set(h) - RW_HOLD_KEYS)
+        if badk:
+            errors.append(f"{entry}: unknown key(s) {badk}; allowed {sorted(RW_HOLD_KEYS)}")
+        if "member" not in h or "ref" not in h:
+            errors.append(f"{entry}: needs member, ref and reason")
+        if "member" in h:
+            check_member(entry, h["member"], "holds")
+        if "ref" in h and not (isinstance(h["ref"], str) and TAG_RE.fullmatch(h["ref"])):
+            errors.append(f"{entry}: ref {h['ref']!r} must be an exact release tag vX.Y.Z")
+        check_reason(entry, h, "a hold")
+    if "ungrouped" in rw and rw["ungrouped"] not in ("free", "one"):
+        errors.append(f"rw_pins.ungrouped must be 'free' or 'one', not {rw['ungrouped']!r}")
+    hc = rw.get("hardcoded", {"enforce": False})
+    if not (isinstance(hc, dict) and set(hc) == {"enforce"} and isinstance(hc["enforce"], bool)):
+        errors.append("rw_pins.hardcoded must be {\"enforce\": true} or {\"enforce\": false}")
+    return errors, no_reason
+
+
 # ---------------------------------------------------------------- workflows
 
 def workflow_files(root):
     d = root / ".github" / "workflows"
     return sorted(list(d.glob("*.yml")) + list(d.glob("*.yaml"))) if d.is_dir() else []
-
-
-def parse_workflow_text(name, text, path=None):
-    if yaml is None:
-        raise Fatal("PyYAML is required (pip install pyyaml); refusing to guess without a YAML parser")
-    label = path or name
-    try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as e:
-        raise Fatal(f"{label}: cannot parse: {str(e).splitlines()[0]}")
-    if not isinstance(doc, dict):
-        raise Fatal(f"{label}: not a workflow mapping")
-    on = doc.get("on", doc.get(True))  # PyYAML reads the bare key `on` as True
-    if isinstance(on, str):
-        triggers = {on}
-    elif isinstance(on, list):
-        triggers = {str(t) for t in on}
-    elif isinstance(on, dict):
-        triggers = {str(t) for t in on}
-    else:
-        triggers = set()
-    jobs = doc.get("jobs") or {}
-    if not isinstance(jobs, dict):
-        raise Fatal(f"{label}: 'jobs' is not a mapping")
-    return {"name": name, "path": path, "doc": doc, "triggers": triggers, "jobs": jobs, "text": text}
 
 
 def load_workflows(root):
@@ -288,7 +367,187 @@ def first_version(cmd, flag, prefix):
     return ""
 
 
+# ---- rw_pins: pin groups, holds and the hardcoded-pin guard (SKILL.md, `lint` with `rw_pins`)
+
+STAMP_PREFIX = "# VENDORED from claude-config skills/workflow-preflight @"  # vendor.sh writes it on line 2
+RW_TEST_NAME_RE = re.compile(r"test_.*\.py|.*_test\.py|.*_test\.go|.*\.test\.[cm]?[jt]sx?|.*\.spec\.[cm]?[jt]sx?"
+                             r"|.*\.bats|test_.*\.sh")
+HEX40_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])")
+
+
+def rw_git_env():
+    """Scrub GIT_DIR & co so a run from inside a git hook cannot act on the hooked repo (copy of hookaudit.git_env:
+    this checker imports only the standard library, and is vendored as one file)."""
+    env = dict(os.environ)
+    names = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True).stdout.split()
+    for n in names:
+        env.pop(n, None)
+    return env
+
+
+def rw_tracked_files(root):
+    """Tracked paths (repo-relative, as git prints them). Exit 2 unless root IS a git checkout's top level:
+    inside a parent repo `ls-files` exits 0 with an empty list, which would read as nothing to check."""
+    env = rw_git_env()
+    try:
+        p = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True, env=env)
+        top = p.stdout.strip()
+        same = p.returncode == 0 and bool(top) and os.path.samefile(top, root)
+    except (OSError, subprocess.SubprocessError):
+        same = False
+    if not same:
+        raise Fatal(f"CANNOT-VERIFY: rw_pins needs the repo root ({root}) to be the top level of a git checkout; "
+                    f"the pin pass and the hardcoded-pin guard list files with `git ls-files`")
+    try:
+        p = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, env=env)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Fatal(f"CANNOT-VERIFY: git ls-files failed in {root}: {e}")
+    if p.returncode != 0:
+        raise Fatal(f"CANNOT-VERIFY: git ls-files failed in {root} (rc={p.returncode})")
+    return [os.fsdecode(x) for x in p.stdout.split(b"\0") if x]
+
+
+def rw_member_matches(norm, ref):
+    return ref["file"] == norm[5:] if norm.startswith("file:") else ref["rw"].lower() == norm[3:]
+
+
+def rw_tag_tuple(tag):
+    return tuple(int(x) for x in tag[1:].split("."))
+
+
+def rw_split(label, refs):
+    """A PIN_SPLIT line when `refs` do not share one release (or one SHA per release), else None."""
+    pins = {}
+    for r in refs:
+        pins.setdefault((r["tag"], r["sha"]), []).append(r["where"])
+    shas = {}
+    for tag, sha in pins:
+        if sha:
+            shas.setdefault(tag, set()).add(sha)
+    if len({t for t, _ in pins}) <= 1 and not any(len(v) > 1 for v in shas.values()):
+        return None
+    parts = [f"{t}{'@' + s[:12] if s else ''} at {', '.join(w)}" for (t, s), w in sorted(pins.items(), key=lambda kv: (rw_tag_tuple(kv[0][0]), kv[0][1] or ""))]
+    return f"PIN_SPLIT {label}: {len(refs)} refs carry {len(pins)} different pins: " + "; ".join(parts)
+
+
+def rw_pin_pass(rw, refs):
+    """Group/hold/ungrouped checks over the RW refs that have a usable release tag.
+    Returns (findings, notes, stats). Raises Fatal when one ref is matched by two groups or two holds."""
+    groups = {n: [rw_member_normal(m) for m in g["members"]] for n, g in rw.get("groups", {}).items()}
+    holds = rw.get("holds", [])
+    hnorm = [rw_member_normal(h["member"]) for h in holds]
+    one = rw.get("ungrouped", "free") == "one"
+    gof, hof, overlaps = {}, {}, []
+    for i, r in enumerate(refs):
+        gs = [n for n, ms in groups.items() if any(rw_member_matches(m, r) for m in ms)]
+        hs = [j for j, m in enumerate(hnorm) if rw_member_matches(m, r)]
+        if len(gs) > 1:
+            overlaps.append(f"{r['where']} ({r['rw']}) is matched by more than one group: {', '.join(map(repr, gs))}")
+        if len(hs) > 1:
+            overlaps.append(f"{r['where']} ({r['rw']}) is matched by more than one hold: {', '.join(holds[j]['member'] for j in hs)}")
+        gof[i] = gs[0] if gs else None
+        hof[i] = hs[0] if hs else None
+    if overlaps:
+        raise Fatal("rw_pins overlap: " + "; ".join(overlaps))
+    findings, notes = [], []
+    post = {n: [] for n in groups}
+    pre = {n: [] for n in groups}
+    ungrouped, held = [], {j: [] for j in range(len(holds))}
+    for i, r in enumerate(refs):
+        if gof[i] is not None:
+            pre[gof[i]].append(r)
+        if hof[i] is not None:
+            held[hof[i]].append(i)
+        elif gof[i] is not None:
+            post[gof[i]].append(r)
+        else:
+            ungrouped.append(r)
+    for n, g in rw.get("groups", {}).items():
+        for m, norm in zip(g["members"], groups[n]):
+            if not any(rw_member_matches(norm, r) for r in refs):
+                findings.append(f"STALE_PIN_MEMBER {n}: {m}: matches no RW ref")
+        if pre[n] and not post[n]:
+            findings.append(f"STALE_PIN_MEMBER {n}: all {len(pre[n])} refs are held")
+        f = rw_split(n, post[n])
+        if f:
+            findings.append(f)
+        if "min" in g:
+            findings += [f"PIN_FLOOR {n}: {r['where']} is at {r['tag']}, below min {g['min']}" for r in post[n]
+                         if rw_tag_tuple(r["tag"]) < rw_tag_tuple(g["min"])]
+        elif len(post[n]) == 1:
+            notes.append(f"group '{n}' has 1 ref and no min, so it checks nothing")
+    sets = dict(post)
+    if one:
+        sets["ungrouped"] = ungrouped
+        f = rw_split("ungrouped", ungrouped)
+        if f:
+            findings.append(f)
+    for j, h in enumerate(holds):
+        if not any(rw_member_matches(hnorm[j], r) for r in refs):
+            findings.append(f"STALE_HOLD {h['member']}: matches no RW ref")
+            continue
+        moved = [refs[i] for i in held[j] if refs[i]["tag"] != h["ref"]]
+        if moved:
+            findings.append(f"HOLD_MOVED {h['member']}: " + ", ".join(f"{r['where']} is at {r['tag']}" for r in moved)
+                            + f", the hold says {h['ref']}")
+            continue
+
+        def redundant(i):
+            s = gof[i] if gof[i] is not None else ("ungrouped" if one else None)
+            rest = {r["tag"] for r in sets.get(s, [])} if s else set()
+            return len(rest) == 1 and refs[i]["tag"] in rest
+        if all(redundant(i) for i in held[j]):
+            findings.append(f"REDUNDANT_HOLD {h['member']}: the rest of its set is already at {refs[held[j][0]]['tag']}; "
+                            f"delete the hold")
+    sha_sets = sum(1 for rs in sets.values() if any(r["sha"] for r in rs))
+    stats = {"groups": len(groups), "holds": len(holds), "held": sum(len(v) for v in held.values()),
+             "ungrouped": len(ungrouped), "sha_sets": sha_sets}
+    return findings, notes, stats
+
+
+def rw_guard(root, tracked, refs):
+    """HARDCODED_PIN hits over the tracked test-named files. Returns (hits, read, vendored, missing)."""
+    live_shas = {r["sha"].lower() for r in refs if r["sha"]}
+    tag_res = {t: re.compile(r"(?<![\w.])" + r"\\?\.".join(map(re.escape, t.split("."))) + r"(?![\w.])")
+               for t in {r["tag"] for r in refs}}
+    hits, read, vendored, missing = [], 0, 0, 0
+    for rel in tracked:
+        if not RW_TEST_NAME_RE.fullmatch(Path(rel).name):
+            continue
+        p = root / rel
+        try:
+            text = p.read_bytes().decode("utf-8", "replace") if p.is_file() else None
+        except OSError:
+            text = None
+        if text is None:
+            missing += 1
+            continue
+        lines = text.splitlines()
+        if len(lines) > 1 and lines[1].startswith(STAMP_PREFIX):
+            vendored += 1
+            continue
+        read += 1
+        names_rw = "reusable-workflows" in text.lower()
+        for n, line in enumerate(lines, 1):
+            what = next((f"SHA {s[:12]}" for s in map(str.lower, HEX40_RE.findall(line)) if s in live_shas), None)
+            if what is None and names_rw:
+                what = next((f"tag {t}" for t, rx in sorted(tag_res.items()) if rx.search(line)), None)
+            if what:
+                hits.append(f"HARDCODED_PIN {rel}:{n}: a live RW pin ({what}) is written into the file; "
+                            f"read it from the workflows instead")
+    return hits, read, vendored, missing
+
+
 def cmd_lint(root, cfg, args):
+    rw = cfg.get("rw_pins")
+    if "rw_pins" in cfg:
+        errors, no_reason = validate_rw_pins(rw)
+        if no_reason:
+            print("\n".join(no_reason))
+            raise Fatal(f"{len(no_reason)} rw_pins entr(ies) without a reason")
+        if errors:
+            raise Fatal("; ".join(errors))
+        tracked = rw_tracked_files(root)
     tools = cfg.get("tools", {})
     for t in ("actionlint", "shellcheck"):
         if not tools.get(t):
@@ -318,7 +577,26 @@ def cmd_lint(root, cfg, args):
         findings += [f"ACTIONLINT {ln}" for ln in p.stdout.splitlines() if re.match(r"^\S+:\d+:\d+: ", ln)]
 
     uses = checked = 0
-    to_verify = []
+    to_verify, rw_refs = [], []
+
+    def org_ref(src, rel, n, line, target, path, ref):
+        """One ref into the org repo: the form rule (exact tag, or SHA + `# vX.Y.Z`), and a record for the pin pass."""
+        where = f"{rel}:{n}"
+        rec = {"src": src, "file": rel, "line": n, "where": where, "rw": path[len(ORG_REPO) + 1:], "tag": None, "sha": None}
+        rw_refs.append(rec)
+        if TAG_RE.fullmatch(ref):
+            rec["tag"] = ref
+            return
+        if not re.fullmatch(r"[0-9a-f]{40}", ref):
+            findings.append(f"UNPINNED {where}: {target} must be an exact tag vX.Y.Z or a 40-hex SHA with a # vX.Y.Z comment")
+            return
+        c = TAG_COMMENT_RE.search(line)
+        if not c:
+            findings.append(f"NO_TAG_COMMENT {where}: {target} is a SHA pin without a `# vX.Y.Z` comment naming its tag")
+        else:
+            rec["tag"], rec["sha"] = c.group(1), ref
+            to_verify.append((where, target, ref, c.group(1)))
+
     for f in files:
         for n, line in enumerate(f.read_text().splitlines(), 1):
             m = USES_RE.match(line)
@@ -330,22 +608,34 @@ def cmd_lint(root, cfg, args):
             where = f"{f.relative_to(root)}:{n}"
             if (path.lower() + "/").startswith(ORG_REPO + "/"):
                 checked += 1
-                if TAG_RE.fullmatch(ref):
-                    continue
-                if not re.fullmatch(r"[0-9a-f]{40}", ref):
-                    findings.append(f"UNPINNED {where}: {target} must be an exact tag vX.Y.Z or a 40-hex SHA with a # vX.Y.Z comment")
-                    continue
-                c = TAG_COMMENT_RE.search(line)
-                if not c:
-                    findings.append(f"NO_TAG_COMMENT {where}: {target} is a SHA pin without a `# vX.Y.Z` comment naming its tag")
-                else:
-                    to_verify.append((where, target, ref, c.group(1)))
+                org_ref("wf", str(f.relative_to(root)), n, line, target, path, ref)
                 continue
             if path.startswith(("./", "docker://")) or "/.github/workflows/" in path:
                 continue
             checked += 1
             if not re.fullmatch(r"[0-9a-f]{40}", ref):
                 findings.append(f"UNPINNED {f.relative_to(root)}:{n}: {target} is not pinned to a full commit SHA")
+    missing_actions = 0
+    if "rw_pins" in cfg:
+        # RW-only pass over the repo's own tracked composite actions: no other `uses:` line is read or counted.
+        for rel in tracked:
+            if Path(rel).name not in ("action.yml", "action.yaml"):
+                continue
+            p = root / rel
+            try:
+                text = p.read_bytes().decode("utf-8", "replace") if p.is_file() else None
+            except OSError:
+                text = None
+            if text is None:
+                missing_actions += 1
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
+                m = USES_RE.match(line)
+                if not m or line.lstrip().startswith("#"):
+                    continue
+                path, _, ref = m.group(1).partition("@")
+                if (path.lower() + "/").startswith(ORG_REPO + "/"):
+                    org_ref("act", rel, n, line, m.group(1), path, ref)
     notes, resolved, offline_why = [], {}, None
     for where, target, sha, tag in to_verify:
         if tag not in resolved and offline_why is None and not args.offline:
@@ -366,7 +656,31 @@ def cmd_lint(root, cfg, args):
     elif to_verify:
         notes.append(f"{len(to_verify)} tag/SHA pin(s) into {ORG_REPO} verified against the remote")
     summary = f"examined: {len(files)} workflows, {uses} uses: lines ({checked} third-party checked)"
-    return finish(findings, [], summary, notes=notes, examined=len(files) and uses)
+    warns, examined, what = [], len(files) and uses, "uses: lines"
+    if "rw_pins" in cfg:
+        usable = [r for r in rw_refs if r["tag"]]
+        pin_findings, pin_notes, st = rw_pin_pass(rw, usable)
+        findings += pin_findings
+        notes += pin_notes
+        if st["sha_sets"] and (args.offline or offline_why is not None):
+            print(f"WARNING: {st['sha_sets']} pin-group comparison(s) rest on an unverified # vX.Y.Z comment "
+                  f"(CANNOT-VERIFY offline)")
+        hits, read, vendored, missing = rw_guard(root, tracked, usable)
+        enforce = rw.get("hardcoded", {}).get("enforce", False)
+        if enforce:
+            findings += hits
+            if read == 0 and examined:
+                examined, what = 0, "test files (hardcoded.enforce is on)"
+        else:
+            warns = ["WARN " + h for h in hits]
+            notes.append("the hardcoded-pin guard is not enforced for this repo "
+                         "(set \"rw_pins\": {\"hardcoded\": {\"enforce\": true}} to fail on hits)")
+        n_act = sum(1 for r in rw_refs if r["src"] == "act")
+        summary += (f"; rw_pins: {len(rw_refs)} RW refs ({len(rw_refs) - n_act} in workflows, {n_act} in action files, "
+                    f"{len(rw_refs) - len(usable)} unresolved), {st['groups']} groups, {st['holds']} holds covering "
+                    f"{st['held']} refs, {st['ungrouped']} ungrouped, {read} test files read "
+                    f"({vendored} vendored skipped, {missing + missing_actions} missing)")
+    return finish(findings, warns, summary, notes=notes, examined=examined, what=what)
 
 
 # ---------------------------------------------------------------- parity
@@ -572,7 +886,6 @@ TOKEN_RE = re.compile(r"""'(?:[^']|'')*'|(?<![\w.])(secrets|vars)(?:\.([A-Za-z_]
 GUARD_RE = re.compile(r"""(?<![\w.])(secrets|vars)\.([A-Za-z_]\w*)\s*[!=]=\s*''""")
 REF_CONFIG_KEYS = {"optional", "dynamic", "dynamic_env"}
 GH_TIMEOUT = 15
-SLUG_RE = re.compile(r"""github\.com[:/](?:\d+/)?([^/\s]+)/([^/\s]+?)(?:\.git)?/?$""")
 
 
 def expression_tokens(text, is_if):
@@ -761,12 +1074,6 @@ def names_from_gh(gh, repo, need_dependabot):
                 dep = None
     return Names({"secrets": set(got["rs"]), "variables": set(got["rv"])},
                  {"secrets": set(got["os"]), "variables": set(got["ov"])}, envs, dep)
-
-
-def repo_slug(root):
-    p = subprocess.run(["git", "-C", str(root), "config", "--get", "remote.origin.url"], capture_output=True, text=True)
-    m = SLUG_RE.search(p.stdout.strip()) if p.returncode == 0 else None
-    return ("%s/%s" % m.groups()) if m else None
 
 
 def classify(ref, names, envname):
@@ -1826,7 +2133,6 @@ TAG_RELEASE_RE = re.compile(r"\bgit\s+tag\b|\bgit\s+push\b[^\n]*--tags|\bgit\s+p
 TAG_RELEASE_ACTIONS = ("softprops/action-gh-release", "ncipollo/release-action", "actions/create-release",
                        "marvinpinto/action-automatic-releases")
 DOCKER_PUSH_RE = re.compile(r"\bdocker\s+push\b|\bdocker\s+(?:buildx\s+)?build\b[^\n]*--push\b")
-GCLOUD_DEPLOY_RE = re.compile(r"\bgcloud\s+(?:run\s+deploy|run\s+services\s+update|deploy|app\s+deploy|functions\s+deploy)\b")
 CACHE_ACTIONS = ("actions/cache@", "actions/cache/restore@")
 GHA_CACHE_RE = re.compile(r"--cache-from[ =]\S*type=gha")
 

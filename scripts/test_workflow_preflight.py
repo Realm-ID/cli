@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# VENDORED from claude-config skills/workflow-preflight @ 4e2328ebbfd2 — edit canonical, not this copy
+# VENDORED from claude-config skills/workflow-preflight @ e8a51c6a342e — edit canonical, not this copy
 """Tests for workflow_preflight.py (W1: lint + parity) — stdlib + PyYAML, no runner to install.
 
 Fixtures are synthetic repos built in temp dirs (no checked-in tree, so the vendored copy of
@@ -14,6 +14,7 @@ whatever version is installed, and stub binaries for the refusal / canary cases.
 """
 import contextlib
 import datetime
+import hashlib
 import importlib.util
 import io
 import json
@@ -1859,6 +1860,44 @@ class DispatchCheckTests(RefsBase):
 @unittest.skipUnless((HERE / "vendor.sh").is_file(),
                      "SKIPPED: vendor.sh is not beside this test (a vendored copy); "
                      "the vendor tests run only from the canonical skill checkout")
+class CommandCallsImportTests(unittest.TestCase):
+    """X1/X2: the checker imports the shared module at the top, loudly when it is missing."""
+
+    def test_missing_module_message_and_exit_code(self):
+        d = Path(tempfile.mkdtemp(prefix="workflow-preflight-alone-"))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        (d / "workflow_preflight.py").write_text((HERE / "workflow_preflight.py").read_text())
+        p = subprocess.run([sys.executable, str(d / "workflow_preflight.py"), "lint"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("error: command_calls.py is missing beside workflow_preflight.py; re-run vendor.sh, "
+                      "or copy command_calls.py beside it", p.stderr)
+
+    def test_other_import_failure_is_not_reported_as_missing_file(self):
+        d = Path(tempfile.mkdtemp(prefix="workflow-preflight-bad-"))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        (d / "workflow_preflight.py").write_text((HERE / "workflow_preflight.py").read_text())
+        (d / "command_calls.py").write_text("import a_module_that_does_not_exist_here\n")
+        p = subprocess.run([sys.executable, str(d / "workflow_preflight.py"), "lint"], capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("a_module_that_does_not_exist_here", p.stderr)
+        self.assertNotIn("is missing beside", p.stderr)
+
+    def test_moved_names_are_the_modules_objects(self):
+        m = load()
+        import command_calls
+        for n in ("Fatal", "parse_workflow_text", "SLUG_RE", "repo_slug", "GCLOUD_DEPLOY_RE", "yaml"):
+            self.assertIs(getattr(m, n), getattr(command_calls, n), n)
+
+    def test_sys_path_insert_is_once(self):
+        load()
+        before = list(sys.path)
+        load()
+        self.assertEqual(sys.path, before)
+
+
+@unittest.skipUnless((HERE / "vendor.sh").is_file(),
+                     "SKIPPED: vendor.sh is not beside this test (a vendored copy); "
+                     "the vendor tests run only from the canonical skill checkout")
 class VendorTests(unittest.TestCase):
     """T6: vendor.sh must exist next to the script. In a vendored copy it does not, so the class
     is skipped with the reason above (reported by unittest, never silently missing)."""
@@ -1875,8 +1914,8 @@ class VendorTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         p = self.vendor("--check")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("compared 5 file(s), 0 drifted", p.stdout)
-        for f in ("laptop_status.sh", "hookaudit.py", "test_hookaudit.py"):
+        self.assertIn("compared 7 file(s), 0 drifted", p.stdout)
+        for f in ("laptop_status.sh", "hookaudit.py", "test_hookaudit.py", "command_calls.py", "test_command_calls.py"):
             self.assertTrue((self.repo / "scripts" / f).is_file(), f)
         v = self.repo / "scripts" / "workflow_preflight.py"
         v.write_text(v.read_text() + "# tamper\n")
@@ -2640,6 +2679,518 @@ class CachesTests(Base):
         rc, out = self.go()
         self.assertEqual(rc, 2, out)
         self.assertIn("examined 0 jobs", out)
+
+
+# ---------------------------------------------------------------- rw_pins (pin groups, holds, guard)
+
+RW_REASON = "a reason that is long enough"
+
+
+def sha_of(tag):
+    """A deterministic fake commit SHA for a release tag; RwPinsBase's fake remote agrees with it."""
+    return hashlib.sha1(tag.encode()).hexdigest()
+
+
+def tagref(path, tag):
+    return f"{ORG}/{path}@{tag}"
+
+
+def shaput(path, tag, sha=None):
+    return f"{ORG}/{path}@{sha or sha_of(tag)}  # {tag}"
+
+
+def grp(*members, **kw):
+    return {"members": list(members), "reason": RW_REASON, **kw}
+
+
+def hold(member, ref, reason=RW_REASON):
+    return {"member": member, "ref": ref, "reason": reason}
+
+
+class RwPinsBase(Base):
+    """A git fixture (git init now, git add at lint time) and a fake tag lookup that agrees with sha_of()."""
+
+    def setUp(self):
+        super().setUp()
+        self.online = {}
+
+        def fake(tag):
+            return self.online.get(tag, sha_of(tag))
+        self.m.remote_tag_sha = fake
+        self.git("init", "-q")
+
+    def git(self, *args, cwd=None):
+        env = dict(os.environ)
+        for n in subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True).stdout.split():
+            env.pop(n, None)
+        p = subprocess.run(["git", *args], cwd=cwd or self.tree, env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def track(self):
+        self.git("add", "-A")
+
+    def put(self, rel, text):
+        p = self.tree / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(text, bytes):
+            p.write_bytes(text)
+        else:
+            p.write_text(text)
+
+    def rwwf(self, name, *uses):
+        steps = "".join(f"      - uses: {u}\n" for u in uses)
+        self.wf(name, "name: w\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n" + steps)
+
+    def action(self, rel, *uses):
+        steps = "".join(f"    - uses: {u}\n" for u in uses)
+        self.put(rel, "name: a\nruns:\n  using: composite\n  steps:\n" + steps)
+
+    def lint(self, rw, *argv, track=True):
+        self.cfg(tools={"actionlint": tool_version("actionlint", "-version"),
+                        "shellcheck": tool_version("shellcheck", "--version", "version")},
+                 rw_pins=rw)
+        if track:
+            self.track()
+        return self.run_cli("lint", *argv)
+
+    def summary(self, out):
+        m = re.search(r"; (rw_pins: .*)", out)
+        return m.group(1) if m else None
+
+
+class RwPinsConfigTests(RwPinsBase):
+    """Stage A: the `rw_pins` config surface. Each error test asserts its OWN message text."""
+
+    def setUp(self):
+        super().setUp()
+        self.rwwf("ci.yml", tagref("actions/x", "v1.0.0"))
+
+    def bad(self, rw):
+        rc, out = self.lint(rw)
+        self.assertEqual(rc, 2, out)
+        return out
+
+    def test_a1_valid_config_is_accepted(self):
+        self.rwwf("release.yml", tagref("actions/a", "v6.5.0"))
+        self.rwwf("release-pr.yml", tagref("actions/b", "v6.5.0"))
+        self.rwwf("repos-deploy-scope.yml", tagref("actions/c", "v5.1.1"))
+        self.rwwf("ci.yml", tagref("actions/image-identity", "v2.0.0"))
+        full = {"groups": {"release-flow": grp("file:release.yml", "file:release-pr.yml", min="v6.5.0"),
+                           "image-identity": grp("rw:actions/image-identity")},
+                "holds": [hold("file:repos-deploy-scope.yml", "v5.1.1")],
+                "ungrouped": "free", "hardcoded": {"enforce": False}}
+        for rw in (full, {}):
+            rc, out = self.lint(rw)
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("unknown key", out)
+
+    def test_a2_unknown_sub_key(self):
+        out = self.bad({"grupos": {}})
+        self.assertIn("grupos", out)
+        self.assertIn("rw_pins", out)
+
+    def test_a3_bad_member_prefix(self):
+        for bad in ("bogus:x", "file:", "rw:", "release.yml"):
+            out = self.bad({"groups": {"g1": grp(bad)}})
+            self.assertIn("rw_pins.groups['g1']", out, bad)
+            self.assertIn("member", out)
+            self.assertIn(repr(bad), out)
+
+    def test_a4_same_member_twice(self):
+        out = self.bad({"groups": {"grp-alpha": grp("file:release.yml"), "grp-beta": grp("file:release.yml")}})
+        self.assertIn("grp-alpha", out)
+        self.assertIn("grp-beta", out)
+        self.assertIn("member", out)
+        out = self.bad({"groups": {"grp-alpha": grp("file:release.yml"), "grp-beta": grp("file:.github/workflows/release.yml")}})
+        self.assertIn("grp-alpha", out)
+        self.assertIn("grp-beta", out)
+        out = self.bad({"holds": [hold("rw:actions/x", "v1.0.0"), hold("rw:actions/x", "v1.0.0")]})
+        self.assertIn("rw_pins.holds[0]", out)
+        self.assertIn("rw_pins.holds[1]", out)
+
+    def test_a5_reason_missing_or_short(self):
+        for reason in (None, "x" * 19):
+            g = grp("file:release.yml")
+            if reason is None:
+                del g["reason"]
+            else:
+                g["reason"] = reason
+            out = self.bad({"groups": {"g1": g}})
+            self.assertIn("NO_REASON rw_pins.groups['g1']", out)
+            self.assertIn("reason", out)
+            h = hold("file:release.yml", "v1.0.0", reason or "x")
+            if reason is None:
+                del h["reason"]
+            else:
+                h["reason"] = reason
+            out = self.bad({"holds": [h]})
+            self.assertIn("NO_REASON rw_pins.holds[0] (file:release.yml)", out)
+
+    def test_a6_malformed_min_and_ref(self):
+        out = self.bad({"groups": {"g1": grp("file:release.yml", min="v6.5")}})
+        self.assertIn("rw_pins.groups['g1']", out)
+        self.assertIn("'v6.5'", out)
+        out = self.bad({"holds": [hold("file:release.yml", "main")]})
+        self.assertIn("rw_pins.holds[0] (file:release.yml)", out)
+        self.assertIn("'main'", out)
+
+    def test_a7_bad_ungrouped_and_hardcoded(self):
+        out = self.bad({"ungrouped": "maybe"})
+        self.assertIn("rw_pins.ungrouped", out)
+        self.assertIn("'maybe'", out)
+        for bad in ({"enforce": "yes"}, {}, {"enforce": True, "x": 1}):
+            out = self.bad({"hardcoded": bad})
+            self.assertIn("rw_pins.hardcoded", out, bad)
+
+    def test_a8_shape_rules(self):
+        cases = [
+            ({"groups": {"g1": {"reason": RW_REASON}}}, "rw_pins.groups['g1']", "members"),
+            ({"groups": {"g1": grp()}}, "rw_pins.groups['g1']", "members"),
+            ({"groups": {"ungrouped": grp("file:a.yml")}}, "rw_pins.groups['ungrouped']", "reserved"),
+            ({"groups": {"my group": grp("file:a.yml")}}, "rw_pins.groups['my group']", "name"),
+            ({"groups": []}, "rw_pins.groups", "object"),
+            ({"holds": {}}, "rw_pins.holds", "list"),
+            ({"holds": [{**hold("file:a.yml", "v1.0.0"), "extra": 1}]}, "rw_pins.holds[0] (file:a.yml)", "extra"),
+        ]
+        for rw, entry, word in cases:
+            out = self.bad(rw)
+            self.assertIn(entry, out, rw)
+            self.assertIn(word, out, rw)
+
+
+class RwPinsTests(RwPinsBase):
+    """Stage B: the pin pass, the overlap check, the guard and the summary."""
+
+    def go(self, rw, *argv, track=True):
+        return self.lint(rw, *argv, track=track)
+
+    def rc(self, got, want, out):
+        """The exit-code check runs AFTER the test's text assertions (cleanups run last), so a test is red on
+        the pin-pass text it expects and not on the exit code alone."""
+        self.addCleanup(self.assertEqual, got, want, out)
+
+    def line(self, out, prefix):
+        hits = [ln for ln in out.splitlines() if ln.startswith(prefix)]
+        self.assertTrue(hits, f"no line starting {prefix!r} in:\n{out}")
+        return hits[0]
+
+    def release2(self, a, b):
+        self.rwwf("release.yml", a, b)
+
+    # ---- B1-B7: the group checks
+    def test_b1_split_in_a_file_group(self):
+        self.release2(tagref("actions/a", "v7.1.0"), tagref("actions/b", "v7.2.0"))
+        rc, out = self.go({"groups": {"release-flow": grp("file:release.yml")}})
+        self.rc(rc, 1, out)
+        ln = self.line(out, "PIN_SPLIT release-flow")
+        self.assertIn("release.yml:7", ln)
+        self.assertIn("release.yml:8", ln)
+
+    def test_b2_tag_and_sha_form_of_one_release_do_not_split(self):
+        self.rwwf("a.yml", tagref("actions/x", "v7.1.0"))
+        self.rwwf("b.yml", shaput("actions/y", "v7.1.0"))
+        rc, out = self.go({"groups": {"g": grp("file:a.yml", "file:b.yml")}})
+        self.rc(rc, 0, out)
+        self.assertNotIn("PIN_SPLIT", out)
+        self.assertIn("rw_pins: 2 RW refs", out)
+        self.assertIn("1 groups", out)
+
+    def test_b3_same_tag_comment_two_shas(self):
+        self.release2(shaput("actions/a", "v7.1.0"), shaput("actions/b", "v7.1.0", sha="d" * 40))
+        rc, out = self.go({"groups": {"g": grp("file:release.yml")}}, "--offline")
+        self.rc(rc, 1, out)
+        self.assertIn("PIN_SPLIT g", out)
+
+    def test_b4_floor_with_tag_pin(self):
+        self.rwwf("release.yml", tagref("actions/a", "v6.4.0"))
+        rc, out = self.go({"groups": {"g": grp("file:release.yml", min="v6.5.0")}})
+        self.rc(rc, 1, out)
+        self.assertIn("PIN_FLOOR g", out)
+
+    def test_b5_floor_with_sha_and_comment(self):
+        self.rwwf("release.yml", shaput("actions/a", "v6.4.0"))
+        rc, out = self.go({"groups": {"g": grp("file:release.yml", min="v6.5.0")}})
+        self.rc(rc, 1, out)
+        self.assertIn("PIN_FLOOR g", out)
+
+    def test_b6_numeric_compare_both_directions(self):
+        self.rwwf("release.yml", tagref("actions/a", "v6.10.0"))
+        rc, out = self.go({"groups": {"g": grp("file:release.yml", min="v6.9.0")}})
+        self.rc(rc, 0, out)
+        self.assertIn("1 groups", out)
+        self.rwwf("release.yml", tagref("actions/a", "v6.9.0"))
+        rc, out = self.go({"groups": {"g": grp("file:release.yml", min="v6.10.0")}})
+        self.rc(rc, 1, out)
+        self.assertIn("PIN_FLOOR g", out)
+
+    def test_b7_one_member_of_two_matches_nothing(self):
+        self.rwwf("release.yml", tagref("actions/a", "v7.1.0"))
+        rc, out = self.go({"groups": {"release-flow": grp("file:release.yml", "file:release-pr.yml")}})
+        self.rc(rc, 1, out)
+        self.assertIn("STALE_PIN_MEMBER release-flow: file:release-pr.yml", out)
+
+    # ---- B8, B12, B27: the overlap check
+    def test_b8_ref_in_two_groups(self):
+        self.rwwf("release.yml", tagref("actions/x", "v7.1.0"))
+        rc, out = self.go({"groups": {"grp-alpha": grp("file:release.yml"), "grp-beta": grp("rw:actions/x")}})
+        self.rc(rc, 2, out)
+        self.assertIn("grp-alpha", out)
+        self.assertIn("grp-beta", out)
+        self.assertIn("rw_pins", out)
+        self.assertIn("overlap", out)
+
+    def test_b12_ref_in_two_holds(self):
+        self.rwwf("release.yml", tagref("actions/x", "v7.1.0"))
+        rc, out = self.go({"holds": [hold("file:release.yml", "v7.1.0"), hold("rw:actions/x", "v7.1.0")]})
+        self.rc(rc, 2, out)
+        self.assertIn("file:release.yml", out)
+        self.assertIn("rw:actions/x", out)
+        self.assertIn("overlap", out)
+
+    def test_b27_ref_in_two_groups_and_held(self):
+        self.rwwf("release.yml", tagref("actions/x", "v7.1.0"))
+        rc, out = self.go({"groups": {"grp-alpha": grp("file:release.yml"), "grp-beta": grp("rw:actions/x")},
+                           "holds": [hold("rw:actions/x", "v7.1.0")]})
+        self.rc(rc, 2, out)
+        self.assertIn("grp-alpha", out)
+        self.assertIn("grp-beta", out)
+        self.assertIn("overlap", out)
+
+    # ---- B9-B15, B30, B31: holds and ungrouped
+    def test_b9_hold_inside_a_file_group_then_moved(self):
+        self.rwwf("release.yml", tagref("actions/a", "v7.1.0"), tagref("actions/b", "v7.1.0"), tagref("actions/x", "v5.1.1"))
+        rw = {"groups": {"g": grp("file:release.yml")}, "holds": [hold("rw:actions/x", "v5.1.1")]}
+        rc, out = self.go(rw)
+        self.rc(rc, 0, out)
+        self.assertIn("1 holds covering 1 refs", out)
+        self.rwwf("release.yml", tagref("actions/a", "v7.1.0"), tagref("actions/b", "v7.1.0"), tagref("actions/x", "v5.2.0"))
+        rc, out = self.go(rw)
+        self.rc(rc, 1, out)
+        self.assertIn("HOLD_MOVED rw:actions/x", out)
+
+    def test_b10_hold_matching_nothing(self):
+        self.rwwf("release.yml", tagref("actions/a", "v7.1.0"))
+        rc, out = self.go({"holds": [hold("rw:actions/nothing", "v1.0.0")]})
+        self.rc(rc, 1, out)
+        self.assertIn("STALE_HOLD rw:actions/nothing", out)
+
+    def test_b11_hold_equal_to_its_groups_tag(self):
+        self.rwwf("release.yml", tagref("actions/a", "v7.1.0"), tagref("actions/b", "v7.1.0"))
+        rc, out = self.go({"groups": {"g": grp("file:release.yml")}, "holds": [hold("rw:actions/b", "v7.1.0")]})
+        self.rc(rc, 1, out)
+        self.assertIn("REDUNDANT_HOLD rw:actions/b", out)
+
+    def test_b13_ungrouped_one_with_mixed_refs(self):
+        uses = [tagref(f"actions/a{i}", "v6.5.1") for i in range(6)] + [tagref("actions/odd", "v5.1.1")]
+        self.rwwf("release.yml", *uses)
+        rc, out = self.go({"ungrouped": "one"})
+        self.rc(rc, 1, out)
+        self.assertIn("PIN_SPLIT ungrouped", out)
+
+    def test_b14_ungrouped_one_with_a_hold_on_the_odd_ref(self):
+        uses = [tagref(f"actions/a{i}", "v6.5.1") for i in range(6)] + [tagref("actions/odd", "v5.1.1")]
+        self.rwwf("release.yml", *uses)
+        rc, out = self.go({"ungrouped": "one", "holds": [hold("rw:actions/odd", "v5.1.1")]})
+        self.rc(rc, 0, out)
+        self.assertIn("1 holds covering 1 refs, 6 ungrouped", out)
+
+    def test_b15_group_emptied_by_holds(self):
+        self.rwwf("release.yml", tagref("actions/x", "v5.1.1"))
+        rc, out = self.go({"groups": {"g": grp("file:release.yml")}, "holds": [hold("rw:actions/x", "v5.1.1")]})
+        self.rc(rc, 1, out)
+        self.assertIn("STALE_PIN_MEMBER g: all 1 refs are held", out)
+
+    def test_b30_hold_on_a_ref_in_no_group_is_never_redundant(self):
+        self.rwwf("release.yml", tagref("actions/a", "v7.1.0"), tagref("actions/x", "v7.1.0"))
+        rc, out = self.go({"holds": [hold("rw:actions/x", "v7.1.0")]})
+        self.rc(rc, 0, out)
+        self.assertNotIn("REDUNDANT_HOLD", out)
+        self.assertIn("1 holds covering 1 refs", out)
+
+    def test_b31_hold_whose_group_is_split_without_it(self):
+        self.rwwf("release.yml", tagref("actions/a", "v7.1.0"), tagref("actions/b", "v7.2.0"), tagref("actions/x", "v7.1.0"))
+        rc, out = self.go({"groups": {"g": grp("file:release.yml")}, "holds": [hold("rw:actions/x", "v7.1.0")]})
+        self.rc(rc, 1, out)
+        self.assertIn("PIN_SPLIT g", out)
+        self.assertNotIn("REDUNDANT_HOLD", out)
+
+    # ---- B16, B17, B26: action files
+    def test_b16_tracked_action_file_joins_an_rw_group(self):
+        self.rwwf("release.yml", tagref("actions/x", "v7.1.0"))
+        self.action(".github/actions/setup/action.yml", tagref("actions/x", "v7.2.0"))
+        rc, out = self.go({"groups": {"g": grp("rw:actions/x")}})
+        self.rc(rc, 1, out)
+        self.assertIn("PIN_SPLIT g", self.line(out, "PIN_SPLIT g"))
+        self.assertIn(".github/actions/setup/action.yml", self.line(out, "PIN_SPLIT g"))
+        self.assertIn("1 in action files", out)
+
+    def test_b17_untracked_action_file_is_not_scanned(self):
+        self.rwwf("release.yml", tagref("actions/x", "v7.1.0"))
+        self.track()
+        self.action(".github/actions/setup/action.yml", tagref("actions/x", "v7.2.0"))
+        rc, out = self.go({"groups": {"g": grp("rw:actions/x")}}, track=False)
+        self.rc(rc, 0, out)
+        self.assertIn("0 in action files", out)
+
+    def test_b26_action_file_reads_only_its_rw_refs(self):
+        self.wf("ci.yml", CI_GOOD)
+        rc, base = self.go({})
+        self.rc(rc, 0, base)
+        self.action(".github/actions/setup/action.yml", "actions/setup-node@v4", tagref("actions/x", "v7.1.0"))
+        rc, out = self.go({})
+        self.rc(rc, 0, out)
+        self.assertNotIn("UNPINNED", out)
+        self.assertIn("1 in action files", out)
+        pick = lambda t: re.search(r"examined: [^;\n]*", t).group(0)
+        self.assertEqual(pick(out), pick(base))
+
+    # ---- B18: offline
+    def test_b18_offline_warns_that_sha_comments_are_unproven(self):
+        self.rwwf("a.yml", shaput("actions/x", "v7.1.0"))
+        self.rwwf("b.yml", tagref("actions/y", "v7.1.0"))
+        rc, out = self.go({"groups": {"g": grp("file:a.yml", "file:b.yml")}}, "--offline")
+        self.rc(rc, 0, out)
+        self.assertIn("1 pin-group comparison(s) rest on an unverified # vX.Y.Z comment (CANNOT-VERIFY offline)", out)
+
+    # ---- B19-B22, B28, B29: the hardcoded-pin guard
+    def live_wf(self):
+        self.rwwf("release.yml", shaput("actions/x", "v7.1.0"))
+
+    def test_b19_live_sha_in_a_test_file_warns_then_enforces(self):
+        self.live_wf()
+        self.put("tests/test_pins.py", f"# pin\nPIN = '{sha_of('v7.1.0')}'\n")
+        rc, out = self.go({})
+        self.rc(rc, 0, out)
+        self.assertIn("WARN HARDCODED_PIN tests/test_pins.py:2", out)
+        rc, out = self.go({"hardcoded": {"enforce": True}})
+        self.rc(rc, 1, out)
+        self.assertIn("HARDCODED_PIN tests/test_pins.py:2", out)
+
+    def test_b20_live_tag_in_a_file_naming_the_repo(self):
+        self.live_wf()
+        self.put("tests/test_pins.py",
+                 '# about reusable-workflows\nA = "v7.1.0"\nB = r" # v7\\.1\\.0\\n"\nC = "v7.1.01"\n')
+        rc, out = self.go({})
+        self.rc(rc, 0, out)
+        self.assertIn("HARDCODED_PIN tests/test_pins.py:2", out)
+        self.assertIn("HARDCODED_PIN tests/test_pins.py:3", out)
+        self.assertNotIn("test_pins.py:4", out)
+
+    def test_b21_vendored_file_is_skipped(self):
+        self.live_wf()
+        self.put("scripts/test_vendored.py",
+                 "#!/usr/bin/env python3\n# VENDORED from claude-config skills/workflow-preflight @abcdef123456\n"
+                 'X = "reusable-workflows v7.1.0"\n')
+        rc, out = self.go({})
+        self.rc(rc, 0, out)
+        self.assertNotIn("HARDCODED_PIN", out)
+        self.assertIn("0 test files read (1 vendored skipped", out)
+
+    def test_b22_live_tag_in_a_file_that_never_names_the_repo(self):
+        self.live_wf()
+        self.put("tests/test_other.py", 'X = "v7.1.0"\n')
+        rc, out = self.go({})
+        self.rc(rc, 0, out)
+        self.assertNotIn("HARDCODED_PIN", out)
+        self.assertIn("1 test files read", out)
+
+    def test_b28_missing_non_utf8_and_non_ascii_test_files(self):
+        self.live_wf()
+        live = sha_of("v7.1.0")
+        self.put("tests/test_gone.py", "x = 1\n")
+        self.put("tests/test_bin.py", b"\xff\xfe\n" + live.encode() + b"\n")
+        self.put("tests/test_\u00e9.py", f"P = '{live}'\n")
+        self.track()
+        (self.tree / "tests/test_gone.py").unlink()
+        rc, out = self.go({}, track=False)
+        self.assertNotIn("Traceback", out)
+        self.assertIn("1 missing", out)
+        self.assertIn("HARDCODED_PIN tests/test_bin.py:2", out)
+        self.assertIn("HARDCODED_PIN tests/test_\u00e9.py:1", out)
+
+    def test_b29_enforce_with_no_test_files_is_exit_2(self):
+        self.live_wf()
+        rc, out = self.go({"hardcoded": {"enforce": True}})
+        self.rc(rc, 2, out)
+        self.assertIn("0 test files read", out)
+
+    # ---- B23: the git precondition
+    def test_b23_root_is_not_a_git_top_level(self):
+        bare = Path(tempfile.mkdtemp(prefix="workflow-preflight-bare-"))
+        parent = Path(tempfile.mkdtemp(prefix="workflow-preflight-parent-"))
+        self.addCleanup(shutil.rmtree, bare, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, parent, ignore_errors=True)
+        self.git("init", "-q", cwd=parent)
+        sub = parent / "sub"
+        for t in (bare, sub):
+            (t / ".github" / "workflows").mkdir(parents=True)
+            (t / ".github" / "workflows" / "ci.yml").write_text(CI_GOOD)
+            self.tree = t
+            rc, out = self.lint({}, track=False)
+            self.rc(rc, 2, out)
+            self.assertIn("CANNOT-VERIFY", out)
+            self.assertIn(t.name, out)
+
+    # ---- B24, B25: the summary
+    def test_b24_summary_counts(self):
+        self.wf("ci.yml", CI_GOOD)
+        self.rwwf("release.yml", tagref("actions/a", "v7.1.0"), shaput("actions/b", "v7.1.0"), tagref("actions/c", "v5.1.1"))
+        self.action(".github/actions/setup/action.yml", tagref("actions/d", "v3.0.0"))
+        self.put("tests/test_a.py", "x = 1\n")
+        self.put("tests/test_v.py", "#!/usr/bin/env python3\n# VENDORED from claude-config skills/workflow-preflight @abcdef123456\n")
+        rc, out = self.go({"groups": {"g": grp("file:release.yml")}, "holds": [hold("rw:actions/c", "v5.1.1")]})
+        self.rc(rc, 0, out)
+        self.assertIn("; rw_pins: 4 RW refs (3 in workflows, 1 in action files, 0 unresolved), 1 groups, "
+                      "1 holds covering 1 refs, 1 ungrouped, 1 test files read (1 vendored skipped, 0 missing)", out)
+
+    def test_b25_positive_control_groups_hold_and_floor_together(self):
+        self.release2(tagref("actions/a", "v6.5.1"), shaput("actions/b", "v6.5.1"))
+        self.rwwf("other.yml", tagref("actions/x", "v5.1.1"), tagref("actions/img", "v2.0.0"))
+        self.put("tests/test_ok.py", "x = 1\n")
+        rc, out = self.go({"groups": {"release-flow": grp("file:release.yml", min="v6.5.0"),
+                                      "image": grp("rw:actions/img")},
+                           "holds": [hold("rw:actions/x", "v5.1.1")]})
+        self.rc(rc, 0, out)
+        self.assertEqual(self.summary(out),
+                         "rw_pins: 4 RW refs (4 in workflows, 0 in action files, 0 unresolved), 2 groups, "
+                         "1 holds covering 1 refs, 0 ungrouped, 1 test files read (0 vendored skipped, 0 missing)")
+
+
+class RwPinsGuardTests(RwPinsBase):
+    """Regression guards, NOT reds: each names the mutation that proves it. G1-G3 and K1 are green by design
+    (G2, G3 and K1 also lean on text only the pin pass prints, so they are red until stage B exists)."""
+
+    def test_g1_no_key_gives_todays_summary(self):  # mutation: print the rw_pins text unconditionally
+        self.wf("ci.yml", CI_GOOD)
+        self.rwwf("r.yml", tagref("actions/x", "v7.1.0"))
+        self.cfg(tools={"actionlint": tool_version("actionlint", "-version"),
+                        "shellcheck": tool_version("shellcheck", "--version", "version")})
+        self.track()
+        rc, out = self.run_cli("lint")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("examined: 2 workflows, 2 uses: lines (2 third-party checked)\n", out)
+        self.assertNotIn("rw_pins", out)
+        self.assertNotIn("HARDCODED_PIN", out)
+
+    def test_g2_a_hex_that_is_not_a_live_pin_is_no_hit(self):  # mutation: flag any 40-hex
+        self.rwwf("r.yml", shaput("actions/x", "v7.1.0"))
+        self.put("tests/test_x.py", f"A = '{sha_of('v7.1.0')}'\nB = '{'e' * 40}'\n")
+        rc, out = self.lint({})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("HARDCODED_PIN tests/test_x.py:1", out)
+        self.assertNotIn("test_x.py:2", out)
+
+    def test_g3_uses_inside_a_printf_is_not_a_ref(self):  # mutation: un-anchor USES_RE
+        self.wf("ci.yml", CI_GOOD + f"      - run: |\n          printf 'uses: {tagref('actions/x', 'v2.6.0')}'\n")
+        rc, out = self.lint({})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("rw_pins: 0 RW refs", out)
+
+    def test_k1_a_run_block_line_starting_with_uses_is_read_as_a_ref(self):
+        # Pins a KNOWN LIMIT (SKILL.md): a later fix must be a visible change to this test.
+        self.wf("ci.yml", CI_GOOD + f"      - run: |\n          uses: {tagref('actions/x', 'v2.6.0')}\n")
+        rc, out = self.lint({})
+        self.assertIn("rw_pins: 1 RW refs", out)
 
 
 if __name__ == "__main__":
