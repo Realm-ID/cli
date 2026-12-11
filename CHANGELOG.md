@@ -3,7 +3,7 @@
 Release notes for consumers of the binary. **WHAT shipped** lives here, the
 **WHY** lives in `DECISIONS.md`, and open work lives in `TODO.md`.
 
-## Unreleased
+## v0.10.1 — step-up stops on `mfa_registration_required` instead of asking for a code (2026-12-11)
 
 ### Fixed
 
