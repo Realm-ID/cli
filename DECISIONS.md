@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-50 entries. Newest first.
+51 entries. Newest first.
 
+- [2026-12-12 — CI runners pinned to ubuntu-24.04 (owner ruling)](#2026-12-12--ci-runners-pinned-to-ubuntu-2404-owner-ruling)
 - [2026-12-11 — Pin freshness WARN; step-up stops on mfa_registration_required (RCA)](#2026-12-11--pin-freshness-warn-step-up-stops-on-mfa_registration_required-rca)
 - [2026-12-11 — Release is a DRAFT until its pin is on main (RCA)](#2026-12-11--release-is-a-draft-until-its-pin-is-on-main-rca)
 - [2026-12-10 — Adopt reusable-workflows v6.9.0 (F-052..F-055): re-vendor preflight, enforce the caches check](#2026-12-10--adopt-reusable-workflows-v690-f-052f-055-re-vendor-preflight-enforce-the-caches-check)
@@ -59,6 +60,10 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-12 — CI runners pinned to ubuntu-24.04 (owner ruling)
+
+Owner ruling 2026-12-12 (root `DECISIONS.md`, post-release rulings): pin the six service/client repos the way root was pinned. 10 `runs-on: ubuntu-latest` lines in 5 workflow files are now `ubuntu-24.04`; 0 remain. Why: `ubuntu-latest` moves without notice. When it moved to Ubuntu 26.04 in 2026-11, Playwright refused to install and docker `.Id` changed meaning, and two root release pairs burned. A pinned label changes only when we change it. The `printf … ubuntu-latest` line in `workflow-hygiene.yml` is a canary fixture and stays. No repo guard was added, because the vendored preflight does not flag a plain `ubuntu-latest` job. Root asked devops for a canonical check.
 
 ## 2026-12-11 — Pin freshness WARN; step-up stops on mfa_registration_required (RCA)
 

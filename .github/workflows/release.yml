@@ -29,7 +29,7 @@ jobs:
   # own that `goreleaser` depends on, ahead of anything getting released.
   changelog:
     name: This tag has its own CHANGELOG.md entry
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +50,7 @@ jobs:
 
   goreleaser:
     needs: [changelog, test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Runaway guard, not an SLA (GitHub's default is 360m).
     timeout-minutes: 60
     steps:
@@ -85,7 +85,7 @@ jobs:
   # commit SHA that contains it. A version is pinned once and never rewritten.
   pin:
     needs: [goreleaser]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -127,7 +127,7 @@ jobs:
   # default success()). Done by the workflow, never by hand.
   publish:
     needs: [pin]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
