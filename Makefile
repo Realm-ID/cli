@@ -49,7 +49,7 @@ check ci:
 # gofmt -l derives the file list from the tree, so a drifted file nobody named is found.
 # Printed before failing so the log names the files, not the count.
 gofmt:
-	@unformatted=$$(gofmt -l cmd); \
+	@unformatted=$$(gofmt -l cmd) || exit 1; \
 	if [ -n "$$unformatted" ]; then echo "$$unformatted"; gofmt -d cmd; exit 1; fi
 
 vet:

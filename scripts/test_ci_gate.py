@@ -454,6 +454,11 @@ class CiYml(unittest.TestCase):
             r = run()
             self.assertNotEqual(r.returncode, 0, "gofmt passed on an unformatted file")
             self.assertIn("x.go", r.stdout + r.stderr, "gofmt failed without naming the file")
+            # gofmt prints a syntax error on stderr and nothing on stdout: that is a failure, not "clean".
+            with open(src, "w") as fh:
+                fh.write("package x\n\nfunc F( {\n")
+            r = run()
+            self.assertNotEqual(r.returncode, 0, "gofmt passed on a file with a syntax error")
         note("gofmt")
 
     def test_gitleaks_pin_in_ci_equals_the_vendored_pins_file(self):

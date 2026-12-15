@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-55 entries. Newest first.
+56 entries. Newest first.
 
+- [2026-12-15 — The gofmt check passed when gofmt itself failed (RCA)](#2026-12-15--the-gofmt-check-passed-when-gofmt-itself-failed-rca)
 - [2026-12-15 — README from-source install never worked; partner names reworded; v0.10.2 is the first release through the tag gate (RCA)](#2026-12-15--readme-from-source-install-never-worked-partner-names-reworded-v0102-is-the-first-release-through-the-tag-gate-rca)
 - [2026-12-15 — Script tests: pin-freshness selftest needs its own git identity (RCA)](#2026-12-15--script-tests-pin-freshness-selftest-needs-its-own-git-identity-rca)
 - [2026-12-15 — Public repo: suites run in GitHub CI, the pre-push hook keeps the lint checks, a release tag needs a green run](#2026-12-15--public-repo-suites-run-in-github-ci-the-pre-push-hook-keeps-the-lint-checks-a-release-tag-needs-a-green-run)
@@ -64,6 +65,14 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-15 — The gofmt check passed when gofmt itself failed (RCA)
+
+- **Symptom.** `make gofmt` exits 0 on a Go file with a syntax error. Found in review of the same target in sdk.
+- **Root cause.** `unformatted=$$(gofmt -l cmd); if ...` drops gofmt's exit status. A syntax error goes to stderr, the list on stdout is empty, and empty reads as clean.
+- **Why it wasn't caught.** The test covered a formatted and an unformatted file, never a broken one. `vet` and the build still stop a broken file that they compile, so nothing bad is known to have passed.
+- **Fix.** `|| exit 1` after the substitution.
+- **Prevention.** The test now also writes a file with a syntax error and requires a failure (seen red first). Same fix and test in sdk.
 
 ## 2026-12-15 — README from-source install never worked; partner names reworded; v0.10.2 is the first release through the tag gate (RCA)
 
