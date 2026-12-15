@@ -336,6 +336,21 @@ class TestPerTag(GateCase):
         self.assertExit(r, 1, "tag-gate: REFUSED v1.0: unknown tag form")
         self.assertNotIn("lightweight", r.all)
 
+    def test_a_tag_that_peels_to_no_commit_is_refused_before_anything_runs(self):
+        # The hook writes `-` as the commit when the pushed object does not peel to a commit.
+        r = self.run_gate([("v1.2.3", "-", "tag")])
+        self.assertExit(r, 1, "tag-gate: REFUSED v1.2.3: not a commit",
+                        "  fix it, then delete the local tag: git tag -d v1.2.3",
+                        "tag-gate: examined 1 of 1 tags, 1 refused")
+        self.assertEqual((self.rc_log(), self.rg_log()), ("", []))
+
+    def test_not_a_commit_is_judged_after_the_form_and_before_annotation(self):
+        r = self.run_gate([("v1.0", "-", "commit"), ("v1.2.3", "-", "commit")])
+        self.assertExit(r, 1, "tag-gate: REFUSED v1.0: unknown tag form",
+                        "tag-gate: REFUSED v1.2.3: not a commit",
+                        "tag-gate: examined 2 of 2 tags, 2 refused")
+        self.assertNotIn("lightweight", r.all)
+
     def test_annotation_is_judged_before_release_check(self):
         self.commit("bad", marker="fail")
         r = self.run_gate([self.gate_row("v1.2.3", "bad", "commit")])

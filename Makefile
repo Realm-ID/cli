@@ -9,7 +9,7 @@ SHELL := /bin/sh
 # PREPUSH_CHECKS: fast, no suites. LOCAL_CHECKS: need this laptop (the secret scan reads
 # the pushed commits). CI_ONLY_CHECKS: the suites, run in GitHub CI and never by the hook.
 PREPUSH_CHECKS := gofmt vet changelog-order workflow-lint workflow-parity todo-hygiene
-LOCAL_CHECKS   := secrets
+LOCAL_CHECKS   := secrets tag-gate
 CI_ONLY_CHECKS := build test script-tests gate-tests secrets-selftest needs-green
 CHECKS         := $(PREPUSH_CHECKS) $(CI_ONLY_CHECKS)
 REPO_SLUG      := Realm-ID/cli
@@ -98,6 +98,8 @@ script-tests:
 gate-tests:
 	python3 scripts/test_ci_gate.py
 	python3 scripts/test_pre_push_hook.py
+	python3 scripts/test_tag_gate.py
+	python3 scripts/test_require_green.py
 
 # Scans the commits being pushed (PUSH_RANGES_FILE); fails closed when gitleaks is missing.
 secrets: tools-gitleaks
@@ -108,6 +110,12 @@ tools-gitleaks:
 
 secrets-selftest:
 	python3 scripts/test_check_secrets.py
+
+# Release tags only (PUSH_TAG_COUNT and PUSH_TAGS_FILE come from the hook; by hand, with no tag
+# to check: make tag-gate PUSH_TAG_COUNT=0, or make tag-gate TAG=v1.2.3). Each tag must be
+# annotated, pass `make release-check` on its own commit, and have a green ci.yml run on GitHub.
+tag-gate:
+	python3 scripts/tag_gate.py --root . --repo $(REPO_SLUG)
 
 needs-green:
 	python3 scripts/check_needs_green.py
