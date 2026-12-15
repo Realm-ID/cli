@@ -5,8 +5,8 @@ name: CI
 # `run:` step here is not `make <target>` (the pinned installers, named `install pinned ...`,
 # are the one exception) or when a step and the Makefile's CHECKS list disagree.
 #
-# It replaces tests.yml, changelog-hygiene.yml and workflow-hygiene.yml. What each of their
-# steps became is in DECISIONS.md.
+# It replaces tests.yml, changelog-hygiene.yml and workflow-hygiene.yml: each of their steps is
+# now a make target below, and the same target runs in the pre-push hook where it is fast.
 #
 # TRIGGERS: push to main + pull_request + workflow_call + manual.
 #
