@@ -406,6 +406,56 @@ class CiYml(unittest.TestCase):
         self.assertEqual((run.get("env") or {}).get("NEEDS_JSON"), "${{ toJSON(needs) }}",
                          f"{AGGREGATOR} must pass NEEDS_JSON through env: {run.get('env')}")
 
+    def test_no_job_or_step_can_fail_open_or_be_skipped(self):
+        """A step that may fail (`continue-on-error`) or may not run (`if`) turns a green run into
+        a lie. The one allowed `if` is the aggregator's `always()`."""
+        examined = 0
+        for jid, job in ci_jobs().items():
+            examined += 1
+            self.assertNotIn("continue-on-error", job, f"job {jid} has continue-on-error")
+            if jid == AGGREGATOR:
+                self.assertEqual(str(job.get("if", "")).strip().strip("${} "), "always()")
+            else:
+                self.assertNotIn("if", job, f"job {jid} has an `if`: {job.get('if')!r}")
+            for i, step in enumerate(job.get("steps", [])):
+                examined += 1
+                what = step.get("name") or step.get("run") or step.get("uses") or i
+                self.assertNotIn("continue-on-error", step, f"job {jid} step {what!r} has continue-on-error")
+                self.assertNotIn("if", step, f"job {jid} step {what!r} has an `if`: {step.get('if')!r}")
+        self.assertGreater(examined, 20, "too few jobs and steps examined")
+
+    def test_the_gate_recipes_run_what_their_names_say(self):
+        text = makefile_text()
+        want = {
+            "vet": ["go vet ./..."],
+            "build": ["go build ./..."],
+            "test": ["go test -race ./..."],
+            "changelog-order": ["./scripts/changelog-hygiene.sh order"],
+        }
+        for target, lines in want.items():
+            _, recipe = target_recipe(text, target)
+            self.assertEqual([l.strip() for l in recipe.splitlines() if l.strip()], lines, f"recipe of `{target}`")
+            note(target)
+
+    def test_gofmt_fails_on_drift_and_passes_when_formatted(self):
+        _, recipe = target_recipe(makefile_text(), "gofmt")
+        self.assertIn("gofmt -l cmd", recipe)
+        os.makedirs(SCRATCH, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as d:
+            os.makedirs(os.path.join(d, "cmd"))
+            src = os.path.join(d, "cmd", "x.go")
+            with open(src, "w") as fh:
+                fh.write("package x\n\nfunc F() int { return 1 }\n")
+            run = lambda: subprocess.run(["make", "-s", "-C", d, "-f", MAKEFILE, "gofmt"], capture_output=True, text=True)
+            r = run()
+            self.assertEqual(r.returncode, 0, f"a formatted file failed gofmt: {r.stdout + r.stderr}"[:300])
+            with open(src, "w") as fh:
+                fh.write("package x\nfunc F()   int {return 1}\n")
+            r = run()
+            self.assertNotEqual(r.returncode, 0, "gofmt passed on an unformatted file")
+            self.assertIn("x.go", r.stdout + r.stderr, "gofmt failed without naming the file")
+        note("gofmt")
+
     def test_gitleaks_pin_in_ci_equals_the_vendored_pins_file(self):
         pins = load_json(PINS)
         job = ci_jobs().get("secrets-selftest")
@@ -511,6 +561,13 @@ class Retired(unittest.TestCase):
         uses = [str(j.get("uses", "")) for j in wf["jobs"].values()]
         self.assertIn("./.github/workflows/ci.yml", uses, f"no release.yml job `uses: ./.github/workflows/ci.yml` ({uses})")
         self.assertNotIn("tests.yml", read_text(RELEASE_YML), "release.yml still names tests.yml")
+
+    def test_release_goreleaser_needs_the_changelog_and_the_tagged_tree_s_tests(self):
+        gr = load_yaml(RELEASE_YML)["jobs"].get("goreleaser")
+        self.assertIsNotNone(gr, "release.yml has no job `goreleaser`")
+        needs = gr.get("needs")
+        needs = [needs] if isinstance(needs, str) else (needs or [])
+        self.assertEqual(sorted(needs), ["changelog", "test"], f"goreleaser.needs is {needs}")
 
 
 # ======================= make check / make ci stubs =======================

@@ -242,15 +242,20 @@ class TestHookBasics(HookCase):
         self.assertIn("pre-push: gate FAILED", r.stderr)
         self.assertIn("`make prepush PUSH_TAG_COUNT=0`", r.stderr)
         self.assertIn("suites run in GitHub CI", r.stderr)
+        self.assertNotIn("make tag-gate", r.stderr)
 
-    def test_gate_failure_on_a_tag_push_has_the_same_message(self):
+    def test_gate_failure_on_a_tag_push_names_the_tag_gate_for_each_tag(self):
         d = self.repo()
         git(d, "tag", "v1.0.0")
-        r = self.run_hook(d, self.stdin_tag("refs/tags/v1.0.0", self.head(d), "v1.0.0"), gate="false")
+        git(d, "tag", "v1.0.1")
+        stdin = (self.stdin_tag("refs/tags/v1.0.0", self.head(d), "v1.0.0")
+                 + self.stdin_tag("refs/tags/v1.0.1", self.head(d), "v1.0.1"))
+        r = self.run_hook(d, stdin, gate="false")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("pre-push: gate FAILED", r.stderr)
-        self.assertIn("`make prepush PUSH_TAG_COUNT=0`", r.stderr)
-        self.assertIn("suites run in GitHub CI", r.stderr)
+        self.assertIn("`make tag-gate TAG=v1.0.0`", r.stderr)
+        self.assertIn("`make tag-gate TAG=v1.0.1`", r.stderr)
+        self.assertNotIn("make prepush", r.stderr)
 
     def test_a_stray_pre_push_gate_variable_does_not_replace_the_gate(self):
         d = self.repo()
@@ -296,6 +301,21 @@ class TestHookRefusals(HookCase):
     def test_h2_an_untracked_file_is_dirty_too(self):
         d = self.repo()
         self.write(d, "untracked", "x")
+        r = self.run_hook(d, self.stdin_branch(d))
+        self.assertRefused(r, "pre-push: refusing. The working tree is dirty")
+
+    def test_h1_checks_every_branch_ref_not_only_the_first(self):
+        d = self.repo()
+        older = git(d, "rev-parse", "HEAD~1")
+        stdin = self.stdin_branch(d, "main") + f"refs/heads/old {older} refs/heads/old {ZERO}\n"
+        r = self.run_hook(d, stdin)
+        self.assertRefused(r, f"pre-push: refusing. 'refs/heads/old' is {older[:12]} but HEAD is {self.head(d)[:12]}")
+
+    def test_h2_an_untracked_file_is_dirty_even_when_the_repo_hides_untracked_files(self):
+        d = self.repo()
+        git(d, "config", "status.showUntrackedFiles", "no")
+        self.write(d, "untracked", "x")
+        self.assertEqual(git(d, "status", "--porcelain"), "", "fixture: the repo setting must hide the file")
         r = self.run_hook(d, self.stdin_branch(d))
         self.assertRefused(r, "pre-push: refusing. The working tree is dirty")
 
@@ -696,6 +716,89 @@ class TestHookRanges(HookCase):
         r = self.run_hook(d, stdin, args=("origin", URL))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.ranges(r), [f"{self.head(d)} --not --remotes=origin"])
+
+
+class TestPrepushRecipe(HookCase):
+    """The real Makefile `prepush` recipe, run by the real make with a fake `make` first on PATH
+    that logs the target the recipe hands it. The lists come from make, not from this file, so the
+    tag gate (LOCAL_CHECKS may or may not carry it) can be reverted alone."""
+
+    REAL_MAKE = shutil.which("make")
+
+    def make_var(self, name):
+        r = subprocess.run([self.REAL_MAKE, "-s", "-C", ROOT, "-f", "Makefile", "-f", "/dev/stdin", f"print-{name}"],
+                           capture_output=True, text=True, input="print-%: ; @echo $($*)\n", env=clean_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        words = r.stdout.split()
+        self.assertTrue(words, f"Makefile variable {name} is empty")
+        return words
+
+    def run_recipe(self, fail_at=None, **env):
+        b = self.tmp()
+        log = os.path.join(b, "log")
+        with open(os.path.join(b, "make"), "w") as fh:
+            fh.write(f"""#!/bin/sh
+for a in "$@"; do t="$a"; done
+echo "$t" >> "{log}"
+[ "$t" = "$FAKE_FAIL_AT" ] && exit 1
+exit 0
+""")
+        os.chmod(os.path.join(b, "make"), 0o755)
+        e = clean_env(FAKE_FAIL_AT=fail_at or "-none-", **env)
+        e["PATH"] = b + os.pathsep + e["PATH"]
+        r = subprocess.run([self.REAL_MAKE, "-C", ROOT, "prepush"], capture_output=True, text=True, env=e)
+        r.ran = open(log).read().split() if os.path.exists(log) else []
+        return r
+
+    def test_the_prepush_checks_are_the_contract_list(self):
+        self.assertEqual(self.make_var("PREPUSH_CHECKS"),
+                         ["gofmt", "vet", "changelog-order", "workflow-lint", "workflow-parity", "todo-hygiene"])
+
+    def test_a_branch_push_runs_the_prepush_checks_then_the_local_checks_in_order(self):
+        want = self.make_var("PREPUSH_CHECKS") + self.make_var("LOCAL_CHECKS")
+        for kind in ({}, {"PUSH_KIND": "branch"}):
+            r = self.run_recipe(**kind)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.ran, want)
+            self.assertNotIn("skipped", r.stdout)
+
+    def test_the_ok_line_counts_every_check(self):
+        n = len(self.make_var("PREPUSH_CHECKS") + self.make_var("LOCAL_CHECKS"))
+        r = self.run_recipe(PUSH_KIND="branch")
+        self.assertRegex(r.stdout, rf"prepush: OK, {n} of {n} checks ran and passed, \d+s")
+
+    def test_a_tag_push_runs_exactly_the_local_checks_and_says_lint_was_skipped(self):
+        local = self.make_var("LOCAL_CHECKS")
+        r = self.run_recipe(PUSH_KIND="tag")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.ran, local)
+        self.assertIn("tag-only push: lint checks skipped", r.stdout)
+        self.assertRegex(r.stdout, rf"prepush: OK, {len(local)} of {len(local)} checks ran and passed")
+
+    def test_a_bad_push_kind_fails_with_its_message_and_runs_nothing(self):
+        for kind in ("both", "TAG"):
+            r = self.run_recipe(PUSH_KIND=kind)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(f"prepush: PUSH_KIND must be branch or tag, got '{kind}'", r.stdout)
+            self.assertEqual(r.ran, [], "a check ran for a bad PUSH_KIND")
+
+    def test_a_failing_check_stops_the_loop_and_names_how_many_passed(self):
+        order = self.make_var("PREPUSH_CHECKS") + self.make_var("LOCAL_CHECKS")
+        total = len(order)
+        for i in (0, 3):
+            r = self.run_recipe(fail_at=order[i], PUSH_KIND="branch")
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertEqual(r.ran, order[:i + 1], "the loop went past the failing check")
+            self.assertIn(f"prepush: FAILED at target '{order[i]}' ({i} of {total} checks passed before it)", r.stdout)
+            self.assertNotIn("prepush: OK", r.stdout)
+
+    def test_a_failing_check_on_a_tag_push_counts_against_the_local_list(self):
+        local = self.make_var("LOCAL_CHECKS")
+        r = self.run_recipe(fail_at=local[-1], PUSH_KIND="tag")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.ran, local)
+        self.assertIn(f"prepush: FAILED at target '{local[-1]}' ({len(local) - 1} of {len(local)} checks passed before it)",
+                      r.stdout)
 
 
 if __name__ == "__main__":
