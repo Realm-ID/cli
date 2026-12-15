@@ -103,7 +103,7 @@ selftest() (
   out="$(CONTRACT="$d/c" ISSUER_DIR="$d/none" PATH="/usr/bin:/bin" check)"
   case "$out" in skip:*) echo "ok - no source is a skip, not ok" ;; *) echo "not ok - no source: $out"; fail=1 ;; esac
   # A stale local clone must not read as a plain ok: a local-only answer is labelled.
-  clean_git init -q "$d/iss" && clean_git -C "$d/iss" -c user.email=a@b -c user.name=t commit -q --allow-empty -m x && clean_git -C "$d/iss" tag -a -m x v0.154.0
+  clean_git init -q "$d/iss" && clean_git -C "$d/iss" -c user.email=a@b -c user.name=t commit -q --allow-empty -m x && clean_git -C "$d/iss" -c user.email=a@b -c user.name=t tag -a -m x v0.154.0
   printf 'issuer_tag=v0.154.0\n' > "$d/c"
   out="$(CONTRACT="$d/c" ISSUER_DIR="$d/iss" PATH="/usr/bin:/bin" check)"
   case "$out" in ok\?:*"local, may be stale"*) echo "ok - local-only tags are labelled stale" ;; *) echo "not ok - local-only: $out"; fail=1 ;; esac

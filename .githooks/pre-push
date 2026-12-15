@@ -1,9 +1,79 @@
-#!/usr/bin/env sh
-# Tracked pre-push gate. Install once: make install-hooks
-# Bypass: git push --no-verify   (or REALMID_SKIP_PREPUSH=1)
-if [ -n "$REALMID_SKIP_PREPUSH" ]; then
-  echo "pre-push: SKIPPED via REALMID_SKIP_PREPUSH" >&2
-  exit 0
+#!/usr/bin/env bash
+# Pre-push gate: runs `make prepush` (the fast publish checks plus the secret scan) on the
+# commit being pushed. Install once with `make install-hooks`. The test suites run in GitHub CI.
+#
+# `make prepush` reads the working tree, so a branch push is refused unless the tree is clean
+# and every pushed ref's local sha is HEAD. A tag is recognised by its REMOTE ref
+# (refs/tags/...); the local ref can be HEAD or another tag's name. A branch and a tag never
+# go in one push: the tag gate needs the branch's CI run, which exists only after the branch lands.
+set -euo pipefail
+
+top=$(git rev-parse --show-toplevel)
+head_sha=$(git rev-parse HEAD)
+cd "$top"
+for v in $(git rev-parse --local-env-vars); do unset "$v"; done
+unset MAKEFLAGS MFLAGS GNUMAKEFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL TAG VERSION
+unset PUSH_RANGES_FILE PUSH_TAGS_FILE PUSH_TAG_COUNT PUSH_KIND
+
+mkdir -p .scratch
+ranges_file="$top/$(mktemp .scratch/pre-push-ranges.XXXXXX)"
+tags_file="$top/$(mktemp .scratch/pre-push-tags.XXXXXX)"
+trap 'rm -f "$ranges_file" "$tags_file"' EXIT
+scope="--remotes"
+if git remote | grep -Fxq -- "${1:-}"; then scope="--remotes=$1"; fi
+
+zero=0000000000000000000000000000000000000000
+pushing=0; branches=0; tags=0; tag_count=0
+branch_refs=()
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue
+  pushing=1
+  commit_sha=$(git rev-parse --verify --quiet "${local_sha}^{commit}" || echo "$local_sha")
+  if [ "$remote_sha" != "$zero" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    echo "${remote_sha}..${commit_sha}" >> "$ranges_file"
+  else
+    echo "${commit_sha} --not ${scope}" >> "$ranges_file"
+  fi
+  case "$remote_ref" in
+    refs/tags/*)
+      tags=1; tag_count=$((tag_count + 1))
+      peeled=$(git rev-parse --verify --quiet "${local_sha}^{commit}" || echo "-")
+      printf '%s\t%s\t%s\n' "${remote_ref#refs/tags/}" "$peeled" "$(git cat-file -t "$local_sha")" >> "$tags_file"
+      ;;
+    *) branches=1; branch_refs+=("$local_ref $local_sha") ;;
+  esac
+done
+[ "$pushing" = 1 ] || exit 0
+
+if [ "$branches" = 1 ] && [ "$tags" = 1 ]; then
+  echo "pre-push: refusing. A branch and a tag cannot go in one push: push the branch, wait for green CI, then push the tag." >&2
+  exit 1
 fi
-echo "pre-push: make check   (bypass: git push --no-verify)" >&2
-make check
+kind=tag
+if [ "$branches" = 1 ]; then
+  kind=branch
+  for e in "${branch_refs[@]}"; do
+    ref=${e% *}; sha=${e#* }
+    c=$(git rev-parse --verify --quiet "${sha}^{commit}" || echo "$sha")
+    if [ "$c" != "$head_sha" ]; then
+      echo "pre-push: refusing. '${ref}' is ${sha:0:12} but HEAD is ${head_sha:0:12};" >&2
+      exit 1
+    fi
+  done
+  if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
+    echo "pre-push: refusing. The working tree is dirty" >&2
+    exit 1
+  fi
+fi
+
+export PUSH_RANGES_FILE="$ranges_file" PUSH_TAGS_FILE="$tags_file" PUSH_TAG_COUNT="$tag_count" PUSH_KIND="$kind"
+make prepush >&2 || {
+  if [ "$kind" = tag ]; then
+    hint=""
+    while IFS=$'\t' read -r name _; do hint="${hint:+$hint, }\`make tag-gate TAG=${name}\`"; done < "$tags_file"
+    echo "pre-push: gate FAILED; push aborted. Reproduce with ${hint}; the suites run in GitHub CI." >&2
+  else
+    echo "pre-push: gate FAILED; push aborted. Reproduce with \`make prepush PUSH_TAG_COUNT=0\`; the suites run in GitHub CI." >&2
+  fi
+  exit 1
+}

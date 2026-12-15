@@ -1,0 +1,227 @@
+name: CI
+
+# This repo's test and hygiene gate: one workflow, every step a `make` target, so the
+# pre-push hook (`make prepush`) and CI cannot drift. scripts/test_ci_gate.py fails when a
+# `run:` step here is not `make <target>` (the pinned installers, named `install pinned ...`,
+# are the one exception) or when a step and the Makefile's CHECKS list disagree.
+#
+# It replaces tests.yml, changelog-hygiene.yml and workflow-hygiene.yml: each of their steps is
+# now a make target below, and the same target runs in the pre-push hook where it is fast.
+#
+# TRIGGERS: push to main + pull_request + workflow_call + manual.
+#
+# `push: main` is load-bearing, not belt-and-braces: this repo pushes straight to main with
+# no PRs, so a `pull_request`-only gate would never fire. There is NO path filter on
+# purpose: a release commit is routinely CHANGELOG-only, which is exactly the commit the
+# changelog check exists to see, and the tag gate (make tag-gate) needs a green run on the
+# very commit that gets tagged. No tag trigger: `release.yml` calls this workflow on the
+# tagged tree as a hard dependency of goreleaser.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # The literal `ci-` prefix is load-bearing. Under `workflow_call`, `github.workflow`
+  # resolves to the CALLER's name, so without it this group would equal `release.yml`'s own
+  # group at tag time, where that workflow sets `cancel-in-progress: false` on purpose.
+  #
+  # A pull request supersedes its own earlier run. Anything else (a push to main, a manual
+  # start, a release call) keys on the commit as well and is never cancelled: a push's run is
+  # the evidence the tag gate reads, so a later push must not erase it. On a pull request
+  # `github.sha` is a new merge commit on every push, so it cannot be part of that key.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # GitHub's implicit default omits pipefail
+    shell: bash
+
+jobs:
+  # The fast publish checks, the same list `make prepush` runs on the laptop (minus the
+  # secret scan, which needs the pushed commits).
+  lint:
+    name: gofmt, vet, changelog order, workflow lint and parity, TODO hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The fleet toolchain, so a result on the dev host agrees with CI. Workflow parity
+      # compares the pinned Go with `go env GOVERSION`.
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.2'
+          cache: true
+
+      # Lint rules change only with a commit: shellcheck is pinned here, and the runner image's
+      # own moves with every image update, so a checksummed release goes first on PATH.
+      - name: install pinned shellcheck
+        env:
+          SC_VERSION: v0.11.0
+          SC_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/sc.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/${SC_VERSION}/shellcheck-${SC_VERSION}.linux.x86_64.tar.xz"
+          echo "${SC_SHA256}  $RUNNER_TEMP/sc.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/sc.tar.xz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/shellcheck-${SC_VERSION}/shellcheck" --version | grep -qx "version: ${SC_VERSION#v}"
+          echo "$RUNNER_TEMP/shellcheck-${SC_VERSION}" >> "$GITHUB_PATH"
+
+      # actionlint is installed from its release tarball and verified against a SHA-256, then
+      # run through the same make target the laptop gate runs (scripts/workflow_preflight.py
+      # lint, which also runs the shellcheck-is-live canary and the SHA-pin check). No
+      # install-and-run action: it cannot be proven to be the version the laptop runs.
+      - name: install pinned actionlint
+        env:
+          AL_VERSION: 1.7.12
+          AL_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/al.tgz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${AL_VERSION}/actionlint_${AL_VERSION}_linux_amd64.tar.gz"
+          echo "${AL_SHA256}  $RUNNER_TEMP/al.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/actionlint-bin"
+          tar -xzf "$RUNNER_TEMP/al.tgz" -C "$RUNNER_TEMP/actionlint-bin" actionlint
+          echo "$RUNNER_TEMP/actionlint-bin" >> "$GITHUB_PATH"
+
+      - run: make gofmt
+      - run: make vet
+      - run: make changelog-order
+      - run: make workflow-lint
+      - run: make workflow-parity
+      - run: make todo-hygiene
+
+  test:
+    name: Unit (go test ./...) on Go 1.27.2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.2'
+          cache: true
+
+      - run: make build
+      - run: make test
+
+  # Same steps as `test`, on the go.mod minimum (what goreleaser ships via `release.yml`):
+  # the gate must compile what is released. A separate job, not a matrix leg, because the
+  # workflow-parity toolchain override is per JOB (DECISIONS.md 2026-11-03). gofmt and vet
+  # run in `lint` only: a waived job may not run a hook check.
+  test-min:
+    name: Unit on Go 1.23 (go.mod minimum)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.23'
+          cache: true
+
+      - run: make build
+      - run: make test
+
+  # The checker scripts' own tests and the gate's tests. Both need the pinned linters, because
+  # the workflow-preflight tests run them. No GH_TOKEN: pin-freshness and the tag gate tests
+  # must pass with no credential, and the answer must not depend on one.
+  script-tests:
+    name: checker scripts and gate tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.27.2'
+          cache: true
+
+      - name: install pinned shellcheck
+        env:
+          SC_VERSION: v0.11.0
+          SC_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/sc.tar.xz" \
+            "https://github.com/koalaman/shellcheck/releases/download/${SC_VERSION}/shellcheck-${SC_VERSION}.linux.x86_64.tar.xz"
+          echo "${SC_SHA256}  $RUNNER_TEMP/sc.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/sc.tar.xz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/shellcheck-${SC_VERSION}/shellcheck" --version | grep -qx "version: ${SC_VERSION#v}"
+          echo "$RUNNER_TEMP/shellcheck-${SC_VERSION}" >> "$GITHUB_PATH"
+
+      - name: install pinned actionlint
+        env:
+          AL_VERSION: 1.7.12
+          AL_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl -sSfLo "$RUNNER_TEMP/al.tgz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${AL_VERSION}/actionlint_${AL_VERSION}_linux_amd64.tar.gz"
+          echo "${AL_SHA256}  $RUNNER_TEMP/al.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/actionlint-bin"
+          tar -xzf "$RUNNER_TEMP/al.tgz" -C "$RUNNER_TEMP/actionlint-bin" actionlint
+          echo "$RUNNER_TEMP/actionlint-bin" >> "$GITHUB_PATH"
+
+      - run: make script-tests
+      - run: make gate-tests
+
+  # The local secret scanner's own tests (scripts/test_check_secrets.py); the hook runs the
+  # scanner itself as `make secrets`. gitleaks is pinned and checksummed here, not taken from a
+  # package manager that ships the latest; the pin must equal scripts/secret_scan_pins.json
+  # (a test asserts it).
+  secrets-selftest:
+    name: secret scanner self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: install pinned gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          mkdir -p .tools/bin
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C .tools/bin gitleaks
+          .tools/bin/gitleaks version | grep -qx "${GITLEAKS_VERSION}"
+
+      - run: make secrets-selftest
+
+  # One required check for branch protection, and the job the tag gate reads: it fails unless
+  # every other job above succeeded (a skipped or cancelled job counts as a failure).
+  # `if: always()` so it still runs, and fails, when a needed job failed.
+  all-green:
+    name: all green
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [lint, test, test-min, script-tests, secrets-selftest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: make needs-green
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}

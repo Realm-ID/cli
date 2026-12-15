@@ -18,8 +18,12 @@ git -C "$victim" -c user.email=a@b -c user.name=t commit -q --allow-empty -m see
 before_log="$(git -C "$victim" log --oneline --all | wc -l | tr -d ' ')"
 
 before_dirs="$(ls "$repo_root/.scratch" | /usr/bin/grep -c '^pin-freshness\.' || true)"
-GIT_DIR="$victim/.git" GIT_WORK_TREE="$victim" GIT_INDEX_FILE="$victim/.git/index" \
-  "$repo_root/scripts/pin-freshness.sh" selftest >"$work/out" 2>&1 || true
+# No global git identity either, as on a CI runner: the selftest must bring its own.
+printf '[user]\n\tuseConfigOnly = true\n' >"$work/gitconfig"
+selftest_rc=0
+GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
+  GIT_DIR="$victim/.git" GIT_WORK_TREE="$victim" GIT_INDEX_FILE="$victim/.git/index" \
+  "$repo_root/scripts/pin-freshness.sh" selftest >"$work/out" 2>&1 || selftest_rc=$?
 
 after_log="$(git -C "$victim" log --oneline --all | wc -l | tr -d ' ')"
 [ "$before_log" = "$after_log" ] && ok "inherited GIT_DIR gains no commit" || bad "victim repo gained commits ($before_log -> $after_log)"
@@ -27,5 +31,8 @@ tags="$(git -C "$victim" tag --list | wc -l | tr -d ' ')"
 [ "$tags" = 0 ] && ok "inherited GIT_DIR gains no tag" || bad "victim repo gained $tags tag(s)"
 after_dirs="$(ls "$repo_root/.scratch" | /usr/bin/grep -c '^pin-freshness\.' || true)"
 [ "$before_dirs" = "$after_dirs" ] && ok "selftest leaves no temp dir" || bad "selftest leaked a temp dir"
-if /usr/bin/grep -q '^not ok' "$work/out"; then bad "selftest itself failed under inherited GIT_DIR"; else ok "selftest passes under inherited GIT_DIR"; fi
+# The exit status decides: a selftest that crashes halfway prints no `not ok` line.
+if [ "$selftest_rc" -ne 0 ] || /usr/bin/grep -q '^not ok' "$work/out"; then
+  bad "selftest itself failed (exit $selftest_rc) with an inherited GIT_DIR and no git identity"; tail -3 "$work/out"
+else ok "selftest passes with an inherited GIT_DIR and no git identity"; fi
 exit "$fail"

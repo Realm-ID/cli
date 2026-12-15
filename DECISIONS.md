@@ -7,8 +7,10 @@ context.
 
 ## Index
 
-52 entries. Newest first.
+54 entries. Newest first.
 
+- [2026-12-15 — Script tests: pin-freshness selftest needs its own git identity (RCA)](#2026-12-15--script-tests-pin-freshness-selftest-needs-its-own-git-identity-rca)
+- [2026-12-15 — Public repo: suites run in GitHub CI, the pre-push hook keeps the lint checks, a release tag needs a green run](#2026-12-15--public-repo-suites-run-in-github-ci-the-pre-push-hook-keeps-the-lint-checks-a-release-tag-needs-a-green-run)
 - [2026-12-15 — Re-vendor workflow-preflight: calls check on by default, vendored tests wired into self-test](#2026-12-15--re-vendor-workflow-preflight-calls-check-on-by-default-vendored-tests-wired-into-self-test)
 - [2026-12-12 — CI runners pinned to ubuntu-24.04 (owner ruling)](#2026-12-12--ci-runners-pinned-to-ubuntu-2404-owner-ruling)
 - [2026-12-11 — Pin freshness WARN; step-up stops on mfa_registration_required (RCA)](#2026-12-11--pin-freshness-warn-step-up-stops-on-mfa_registration_required-rca)
@@ -61,6 +63,27 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-15 — Script tests: pin-freshness selftest needs its own git identity (RCA)
+
+- **Symptom.** First CI run of the script tests (run 49520484595): `make script-tests` stopped with "Committer identity unknown", exit 128, and `all green` went red.
+- **Root cause.** The `selftest` in `scripts/pin-freshness.sh` gave its throwaway repo an author for `git commit` but not for `git tag -a`, which also needs one. A laptop has a global git identity that filled the gap; a CI runner has none.
+- **Why it was not caught.** The script tests had only ever run on laptops. And `scripts/pin-freshness_test.sh` discarded the selftest's exit status and looked only for `not ok` lines, so a selftest that crashed halfway counted as a pass.
+- **Fix.** The tag command names its own identity.
+- **Prevention.** `pin-freshness_test.sh` now runs the selftest with no git identity and fails on any non-zero exit. It was red before the fix. The other quick script tests pass with no identity too.
+
+## 2026-12-15 — Public repo: suites run in GitHub CI, the pre-push hook keeps the lint checks, a release tag needs a green run
+
+Why: owner rule 2026-12-14: a public repo runs its test suites in GitHub CI, not on the laptop. cli is public. Approved plan: `plans/2026-12-15-public-repos-ci-split.md` in the umbrella repo (cli is the pilot; the sdk follows after cli has released once through this path).
+What replaces the local suites:
+- The pre-push hook runs exactly `make prepush`: the lint checks (gofmt, vet, changelog order, workflow lint and parity, todo hygiene), the secret scan and the tag gate. No test suite. `make check` and `make ci` are stubs that fail and name `make prepush`.
+- One `ci.yml` runs every suite (build, `go test -race`, the script tests, the gate tests, the secret-scan self-test) and ends in a job named `all green`, which fails unless every other job passed. It has no `paths-ignore`, so every push to main gets a full run on its last commit, CHANGELOG-only pushes included. `release.yml` calls it before publishing.
+- The tag gate refuses a release tag unless `ci.yml` has finished green on that exact commit, the tag is annotated, and `make release-check` passes. A branch and a tag are never pushed together. The hook also refuses a branch push with uncommitted changes, or when the pushed commit is not the checked-out one, because the checks read the files on disk.
+Working rule: main can be red for a few minutes after a push, because tests no longer run before it. A red main is fixed or reverted before any other work in this repo, and nothing is tagged, packed or deployed from a commit that is not green. A red run is cleared only by re-running that run or by a new commit.
+The tag gate is its own commit, separate from the move of the suites, so it can be reverted alone if it proves wrong.
+The release workflow's pin commit gets no CI run (GitHub starts no workflows for pushes made with the workflow token), so a tag on it is refused. The remedy is to start `ci.yml` by hand on main, then tag.
+Changes an earlier decision: the 2026-11-03 entry above (Go 1.23 minimum leg as its own job) kept `test-min` with "identical steps". `test-min` no longer repeats gofmt and vet: they run once, on the current toolchain, in the lint checks. It still proves that the code builds and passes its tests on the go.mod minimum.
+Supersedes the 2026-09-05 (latest) decision, "a local `make check` before `git push`": its premise (run the tests on the laptop before pushing) is replaced by this entry. The lint half of its argument still holds and stays in the hook. Its text is kept below as history.
 
 ## 2026-12-15 — Re-vendor workflow-preflight: calls check on by default, vendored tests wired into self-test
 
@@ -498,6 +521,8 @@ script would be tidier and unrunnable.
 
 ## 2026-09-05 (latest) — a local `make check` before `git push`, not just a CI verdict after it
 
+> **Superseded 2026-12-15** by "Public repo: suites run in GitHub CI, the pre-push hook keeps the lint checks, a release tag needs a green run". The text below is history; the hook now runs `make prepush`, and `make check` is a stub.
+
 **Problem.** This repo has a 100% CI success rate (0 failures / 28 runs) — the
 one clean repo in the `Realm-ID/project` workspace. That is not because its
 gates are weaker; it is because they are cheap and few (`gofmt`, `go build`,
@@ -520,8 +545,7 @@ contract all of them implement):
   working tree, before any tag exists; `install-hooks` points
   `core.hooksPath` at the tracked `.githooks/`; `self-test` runs the new
   checker script's own tests.
-- `.githooks/pre-push` — runs `make check`, bypassable via `--no-verify` or
-  `REALMID_SKIP_PREPUSH=1`. Not version-controlled by git itself, hence the
+- `.githooks/pre-push` — runs `make check`. Not version-controlled by git itself, hence the
   tracked directory + `core.hooksPath` indirection.
 - `scripts/preflight-parity.sh` (+ `preflight-parity_test.sh`) — this repo's
   gofmt/build/vet/test/changelog commands are re-typed in the Makefile rather
