@@ -36,7 +36,7 @@ jobs:
       - run: ./scripts/changelog-hygiene.sh tag "$GITHUB_REF_NAME"
 
   # The suite, run against the TAGGED tree, as a hard dependency of the
-  # release. `tests.yml` is the same workflow that gates pushes to main; it is
+  # release. `ci.yml` is the same workflow that gates pushes to main; it is
   # invoked here rather than duplicated so the release can never be gated by a
   # weaker check than a routine commit is.
   #
@@ -46,7 +46,7 @@ jobs:
   # (`v0.106.0`) and an unverified one (`v0.117.0`). The CLI has no promote
   # step to teach, so the gate is a dependency instead.
   test:
-    uses: ./.github/workflows/tests.yml
+    uses: ./.github/workflows/ci.yml
 
   goreleaser:
     needs: [changelog, test]

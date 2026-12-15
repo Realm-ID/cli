@@ -3,21 +3,22 @@
   "toolchain": {"go": "1.27.2"},
   "toolchain_overrides": {
     "release.yml:goreleaser": {"go": "1.23", "reason": "builds the release at the go.mod minimum (go 1.23), which is what goreleaser ships; DECISIONS.md 2026-10-21"},
-    "tests.yml:test-min": {"go": "1.23", "reason": "go.mod minimum leg, matches goreleaser; DECISIONS.md 2026-11-03"}
+    "ci.yml:test-min": {"go": "1.23", "reason": "go.mod minimum leg, matches goreleaser; DECISIONS.md 2026-11-03"}
   },
-  "local_gate": "make check",
+  "local_gate": "make prepush",
   "caches": {"enforce": true, "waivers": []},
   "adopted": "2026-10-20",
   "jobs": {
-    "tests.yml:test": {"local": "go test -race ./...", "marker": "go-test"},
-    "tests.yml:test-min": {"waiver": "ci-only", "reason": "proves the go.mod minimum (Go 1.23); the laptop runs the fleet toolchain 1.27.2 so this leg cannot run in the pre-push gate; tests.yml:test is the mapped job and make check runs the same suite"},
-    "changelog-hygiene.yml:order": {"local": "./scripts/changelog-hygiene.sh order", "marker": "changelog-order"},
-    "workflow-hygiene.yml:lint": {"local": "make workflow-lint"},
-    "workflow-hygiene.yml:pinned": {"local": "make workflow-parity", "marker": "workflow-parity"},
-    "release.yml:changelog": {"waiver": "release-only", "reason": "runs on a pushed tag only; make release-check VERSION=x.y.z is the pre-tag equivalent, not part of the pre-push gate"},
-    "release.yml:test": {"waiver": "release-only", "reason": "workflow_call of tests.yml on the tagged tree; tests.yml:test is the mapped job and make check runs the same suite"},
+    "ci.yml:lint": {"local": "make workflow-lint"},
+    "ci.yml:test": {"waiver": "ci-only", "reason": "the suite, run only on the runner: make build and make test; the pre-push hook never runs a suite"},
+    "ci.yml:test-min": {"waiver": "ci-only", "reason": "proves the go.mod minimum (Go 1.23) with make build and make test; the laptop runs the fleet toolchain 1.27.2 so this leg cannot run in the pre-push gate; ci.yml:test is the mapped job"},
+    "ci.yml:script-tests": {"waiver": "ci-only", "reason": "the checker scripts' and the gate's own tests: make script-tests and make gate-tests, about four minutes, run only on the runner"},
+    "ci.yml:secrets-selftest": {"waiver": "ci-only", "reason": "the secret scanner's own tests, make secrets-selftest; the hook runs the scanner itself as make secrets"},
+    "ci.yml:all-green": {"waiver": "ci-only", "reason": "aggregates the other ci.yml jobs into the one required check, make needs-green; needs the runner's NEEDS_JSON"},
+    "release.yml:changelog": {"waiver": "release-only", "reason": "runs on a pushed tag only; make release-check VERSION=x.y.z is the pre-tag equivalent, not part of the branch push gate"},
+    "release.yml:test": {"waiver": "release-only", "reason": "workflow_call of ci.yml on the tagged tree; the ci.yml jobs are mapped above and make prepush runs the fast subset"},
     "release.yml:goreleaser": {"waiver": "release-only", "reason": "builds and publishes release artefacts from a pushed tag; needs GITHUB_TOKEN and network, cannot run in a pre-push gate"},
-    "release.yml:pin": {"waiver": "release-only", "reason": "commits the release's sha256 pin to main from a pushed tag; needs the build artifact and a write token; pin.sh itself is covered by scripts/setup-pin_test.sh in make self-test"},
-    "release.yml:publish": {"waiver": "release-only", "reason": "publishes the draft release from a pushed tag after the pin job; needs a write token; its ordering is pinned by scripts/test_release_workflow.py in make self-test"}
+    "release.yml:pin": {"waiver": "release-only", "reason": "commits the release's sha256 pin to main from a pushed tag; needs the build artifact and a write token; pin.sh itself is covered by scripts/setup-pin_test.sh in make script-tests"},
+    "release.yml:publish": {"waiver": "release-only", "reason": "publishes the draft release from a pushed tag after the pin job; needs a write token; its ordering is pinned by scripts/test_release_workflow.py in make script-tests"}
   }
 }

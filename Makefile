@@ -1,67 +1,69 @@
 SHELL := /bin/sh
 .DEFAULT_GOAL := help
 
-# Local preflight gates. See .scratch/preflight/SPEC.md (workspace root) for
-# the contract this Makefile implements, and DECISIONS.md for why.
+# One definition per check: a make target. The pre-push hook runs `make prepush`
+# (PREPUSH_CHECKS, then LOCAL_CHECKS); .github/workflows/ci.yml runs every
+# PREPUSH_CHECKS and CI_ONLY_CHECKS entry as `make <target>`. scripts/test_ci_gate.py
+# fails when the two lists and the workflow disagree. See DECISIONS.md for why.
+#
+# PREPUSH_CHECKS: fast, no suites. LOCAL_CHECKS: need this laptop (the secret scan reads
+# the pushed commits). CI_ONLY_CHECKS: the suites, run in GitHub CI and never by the hook.
+PREPUSH_CHECKS := gofmt vet changelog-order workflow-lint workflow-parity todo-hygiene
+LOCAL_CHECKS   := secrets
+CI_ONLY_CHECKS := build test script-tests gate-tests secrets-selftest needs-green
+CHECKS         := $(PREPUSH_CHECKS) $(CI_ONLY_CHECKS)
+REPO_SLUG      := Realm-ID/cli
 
-.PHONY: help check release-check install-hooks self-test workflow-lint workflow-parity todo-hygiene
+.PHONY: help prepush check ci release-check pin-freshness install-hooks tools-gitleaks $(CHECKS) $(LOCAL_CHECKS)
 
 help: ## List available targets
 	@echo "Targets:"
-	@echo "  check          run the cheap CI gates locally (gofmt, build, vet,"
-	@echo "                 go test -race, changelog order). <60s, no network."
-	@echo "  release-check  VERSION=x.y.z — the release-time changelog gate,"
-	@echo "                 runnable before the tag exists."
+	@echo "  prepush        what the pre-push hook runs: $(PREPUSH_CHECKS) $(LOCAL_CHECKS)."
+	@echo "                 By hand: make prepush PUSH_TAG_COUNT=0"
+	@echo "  <check>        any one of: $(CHECKS)"
+	@echo "                 (the suites run in GitHub CI; the same target name reproduces one job)"
+	@echo "  release-check  VERSION=x.y.z, the release-time changelog gate, runnable before the tag exists"
 	@echo "  install-hooks  git config core.hooksPath .githooks"
-	@echo "  workflow-lint  actionlint + shellcheck (pinned) over .github/workflows"
-	@echo "  workflow-parity every CI job maps to a local step or a waiver"
-	@echo "  todo-hygiene   fleet TODO.md checker"
-	@echo "  self-test     run this repo's checker-script tests"
 
-# Mirrors .github/workflows/tests.yml (gofmt, build, vet, go test -race) and
-# .github/workflows/changelog-hygiene.yml's push gate (order), invoked with
-# the SAME command strings CI uses. self-test runs first, per the
-# checker-tests rule: a broken checker script must fail as a broken checker,
-# never as a false finding. scripts/preflight-parity.sh then asserts those
-# command strings still match the YAML, so a drift fails loudly instead of
-# quietly weakening this target.
-#
-# No golangci-lint here: this repo's tests.yml runs no lint step, so there is
-# nothing to mirror — inventing one would make `check` diverge from CI, which
-# the SPEC forbids.
-check:
-	@fail=0; \
-	echo "==> self-test (checker scripts must pass before they gate anything)"; \
-	$(MAKE) --no-print-directory self-test || { echo "FAILED: self-test (make self-test)"; fail=1; }; \
-	echo "==> preflight-parity (Makefile vs CI drift check)"; \
-	./scripts/preflight-parity.sh || { echo "FAILED: preflight-parity (./scripts/preflight-parity.sh)"; fail=1; }; \
-	echo "==> gofmt (mirrors tests.yml: gofmt -l cmd)"; \
-	unformatted=$$(gofmt -l cmd); \
-	if [ -n "$$unformatted" ]; then \
-		echo "$$unformatted"; gofmt -d cmd; \
-		echo "FAILED: gofmt (gofmt -l cmd)"; fail=1; \
-	else echo "ok"; fi; \
-	echo "==> build (mirrors tests.yml: go build ./...)"; \
-	go build ./... && echo ok || { echo "FAILED: build (go build ./...)"; fail=1; }; \
-	echo "==> vet (mirrors tests.yml: go vet ./...)"; \
-	go vet ./... && echo ok || { echo "FAILED: vet (go vet ./...)"; fail=1; }; \
-	echo "==> test -race (mirrors tests.yml: go test -race ./...; measured ~22s, 2026-09-05, one package)"; \
-	echo "::preflight-step::go-test"; \
-	go test -race ./... || { echo "FAILED: test (go test -race ./...)"; fail=1; }; \
-	echo "==> changelog order (mirrors changelog-hygiene.yml: ./scripts/changelog-hygiene.sh order)"; \
-	echo "::preflight-step::changelog-order"; \
-	./scripts/changelog-hygiene.sh order || { echo "FAILED: changelog order (./scripts/changelog-hygiene.sh order)"; fail=1; }; \
-	echo "==> workflow lint (mirrors workflow-hygiene.yml: make workflow-lint)"; \
-	$(MAKE) --no-print-directory workflow-lint || { echo "FAILED: workflow lint (make workflow-lint)"; fail=1; }; \
-	echo "==> workflow parity (mirrors workflow-hygiene.yml: make workflow-parity)"; \
-	$(MAKE) --no-print-directory workflow-parity || { echo "FAILED: workflow parity (make workflow-parity)"; fail=1; }; \
-	echo "==> todo hygiene (make todo-hygiene)"; \
-	$(MAKE) --no-print-directory todo-hygiene || { echo "FAILED: todo hygiene (make todo-hygiene)"; fail=1; }; \
-	if [ "$$fail" != "0" ]; then \
-		echo ""; echo "make check: one or more gates FAILED — re-run the exact command printed above"; \
-		exit 1; \
-	fi; \
-	echo ""; echo "make check: all gates passed"
+# The hook exports PUSH_KIND (branch or tag), PUSH_TAG_COUNT, PUSH_RANGES_FILE and PUSH_TAGS_FILE.
+# A tag-only push skips the lint checks: the green CI run on the tagged commit covers them.
+prepush:
+	@if [ "$$(git config core.hooksPath 2>/dev/null)" != ".githooks" ]; then \
+	  echo "prepush: warning: pre-push hook not installed; run 'make install-hooks'"; fi
+	@case "$${PUSH_KIND:-branch}" in \
+	  branch) list="$(PREPUSH_CHECKS) $(LOCAL_CHECKS)" ;; \
+	  tag) list="$(LOCAL_CHECKS)"; \
+	    echo "prepush: tag-only push: lint checks skipped, the green CI run on the tagged commit covers them" ;; \
+	  *) echo "prepush: PUSH_KIND must be branch or tag, got '$$PUSH_KIND'"; exit 2 ;; \
+	esac; \
+	total=$$(set -- $$list; echo $$#); \
+	start=$$(date +%s); n=0; for t in $$list; do \
+	  echo "== prepush: $$t"; \
+	  make --no-print-directory $$t || { echo "prepush: FAILED at target '$$t' ($$n of $$total checks passed before it)"; exit 1; }; \
+	  n=$$((n+1)); \
+	done; echo "prepush: OK, $$n of $$total checks ran and passed, $$(( $$(date +%s) - start ))s"
+
+check ci:
+	@echo 'make $@ is retired: the hook runs `make prepush`; the suites run in GitHub CI. By hand: `make prepush PUSH_TAG_COUNT=0`' >&2; exit 2
+
+# gofmt -l derives the file list from the tree, so a drifted file nobody named is found.
+# Printed before failing so the log names the files, not the count.
+gofmt:
+	@unformatted=$$(gofmt -l cmd); \
+	if [ -n "$$unformatted" ]; then echo "$$unformatted"; gofmt -d cmd; exit 1; fi
+
+vet:
+	go vet ./...
+
+build:
+	go build ./...
+
+# -race was measured clean before it was added (2026-09-05: 0 races, one package).
+test:
+	go test -race ./...
+
+changelog-order:
+	./scripts/changelog-hygiene.sh order
 
 # Fleet workflow-preflight (.workflow-preflight.json): actionlint + shellcheck at the
 # pinned versions with a canary and the SHA-pin check; parity proves every CI job is
@@ -71,19 +73,49 @@ workflow-lint:
 	python3 scripts/workflow_preflight.py lint
 
 workflow-parity:
-	@echo "::preflight-step::workflow-parity"
 	python3 scripts/workflow_preflight.py parity
 	python3 scripts/workflow_preflight.py caches
 
 todo-hygiene:
 	python3 scripts/todo_hygiene.py
 
-# Mirrors release.yml's `changelog` job — the tag about to be pushed must
-# already have its own CHANGELOG.md entry. release.yml only learns this AFTER
-# the tag is pushed and immutable; this lets it be fixed before that point.
-# The goreleaser job itself needs network + GITHUB_TOKEN and is out of scope
-# for a local gate (SPEC.md D3: reuse the hygiene script, don't reimplement
-# the release).
+# This repo's checker-script tests: a broken checker must fail as a broken checker, never as
+# a false finding. revendor-spec.sh REFUSES to vendor the issuer spec from anything but a
+# release tag, and its self-test proves the refusal still fires. The vendored copy's own
+# integrity gate is a Go test (cmd/realm-id/spec_contract_test.go), covered by `make test`.
+script-tests:
+	./scripts/revendor-spec.sh selftest
+	./scripts/setup-pin_test.sh
+	./scripts/pin-freshness.sh selftest
+	./scripts/pin-freshness_test.sh
+	python3 scripts/test_workflow_preflight.py
+	python3 scripts/test_command_calls.py
+	python3 scripts/test_hookaudit.py
+	python3 scripts/test_todo_hygiene.py
+	python3 scripts/test_release_workflow.py
+
+# The gate's own tests: lists, ci.yml shape, the pre-push hook.
+gate-tests:
+	python3 scripts/test_ci_gate.py
+	python3 scripts/test_pre_push_hook.py
+
+# Scans the commits being pushed (PUSH_RANGES_FILE); fails closed when gitleaks is missing.
+secrets: tools-gitleaks
+	python3 scripts/check_secrets.py --root .
+
+tools-gitleaks:
+	python3 scripts/check_secrets.py --install
+
+secrets-selftest:
+	python3 scripts/test_check_secrets.py
+
+needs-green:
+	python3 scripts/check_needs_green.py
+
+# Mirrors release.yml's `changelog` job: the tag about to be pushed must already have
+# its own CHANGELOG.md entry. release.yml only learns this AFTER the tag is pushed and
+# immutable; this lets it be fixed before that point. The goreleaser job itself needs
+# network + GITHUB_TOKEN and is out of scope for a local gate.
 release-check:
 	@if [ -z "$(VERSION)" ]; then \
 		echo "usage: make release-check VERSION=x.y.z" >&2; \
@@ -94,31 +126,10 @@ release-check:
 
 # WARN-only freshness check for the vendored issuer spec pin (needs gh or a sibling issuer checkout;
 # prints its own `skip:` reason otherwise). Run by `release-check` so every release sees the drift;
-# not part of `check`: it reads the network and must never gate a push.
+# not part of the pre-push gate: it reads the network and must never gate a push.
 pin-freshness:
 	./scripts/pin-freshness.sh check
 
 install-hooks:
 	git config core.hooksPath .githooks
-	@echo "core.hooksPath -> .githooks (pre-push now runs 'make check')"
-
-# scripts/changelog-hygiene.sh ships with no test suite of its own (it is a
-# pre-existing script, not new in this pass). preflight-parity.sh IS new and
-# renders a verdict, so its tests run here per the checker-tests rule.
-#
-# revendor-spec.sh renders a verdict too — it REFUSES to vendor the issuer spec
-# from anything but a release tag, which is the only thing standing between this
-# binary and a command tree generated from an unreleased spec. Its self-test
-# proves the refusal still fires. The vendored copy's own integrity gate is a Go
-# test (cmd/realm-id/spec_contract_test.go), already covered by `go test -race`.
-self-test:
-	./scripts/preflight-parity_test.sh
-	./scripts/revendor-spec.sh selftest
-	./scripts/setup-pin_test.sh
-	./scripts/pin-freshness.sh selftest
-	./scripts/pin-freshness_test.sh
-	python3 scripts/test_workflow_preflight.py
-	python3 scripts/test_command_calls.py
-	python3 scripts/test_hookaudit.py
-	python3 scripts/test_todo_hygiene.py
-	python3 scripts/test_release_workflow.py
+	@echo "core.hooksPath -> .githooks (pre-push now runs 'make prepush')"
