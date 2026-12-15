@@ -82,6 +82,7 @@ warning against concurrent `auth login`); these are the code fixes.
 
 - [ ] `cmd/realm-id/spec.go` — Expose `realm-id messaging` (ADR-115). Owner ruling 2026-10-17: build it; the secret is read from stdin or an interactive prompt, never a flag; ships in the next cli release. Hidden via skipBFFOnly until then
 - [ ] `README.md:30` — the From-source install line says `go install github.com/Realm-ID/cli/cmd/realm-id@latest`, but `go.mod` names the module `realmid.dev/cli`, and `realmid.dev/cli?go-get=1` serves no Go import tag. Go normally refuses such a mismatch, so the command probably fails. INFERRED from reading `go.mod` and the README, NOT run. Run it from a clean directory; if it fails, change the README to a working install route (or rename the module, which is an owner call).
+- [ ] `scripts/check_secrets.py` — the secret scan does not read annotated tag messages, so a secret written in one would be published unscanned. The fix belongs in the shared scanner; change it there, then re-vendor this copy. Do not edit the vendored scanner here.
 
 ## Tracked privately
 

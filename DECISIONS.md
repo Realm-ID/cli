@@ -68,8 +68,8 @@ context.
 Why: owner rule 2026-12-14: a public repo runs its test suites in GitHub CI, not on the laptop. cli is public. Approved plan: `plans/2026-12-15-public-repos-ci-split.md` in the umbrella repo (cli is the pilot; the sdk follows after cli has released once through this path).
 What replaces the local suites:
 - The pre-push hook runs exactly `make prepush`: the lint checks (gofmt, vet, changelog order, workflow lint and parity, todo hygiene), the secret scan and the tag gate. No test suite. `make check` and `make ci` are stubs that fail and name `make prepush`.
-- One `ci.yml` runs every suite (build, `go test -race`, the script tests, the gate tests, the secret-scan self-test) and ends in a job named `all green`, which fails unless every other job passed. It has no `paths-ignore`, so every commit on main gets a full run, CHANGELOG-only commits included. `release.yml` calls it before publishing.
-- The tag gate refuses a release tag unless `ci.yml` has finished green on that exact commit, the tag is annotated, and `make release-check` passes. A branch and a tag are never pushed together. The hook also refuses a branch push with uncommitted changes, or when the pushed branch is not the checked-out one, because the checks read the files on disk.
+- One `ci.yml` runs every suite (build, `go test -race`, the script tests, the gate tests, the secret-scan self-test) and ends in a job named `all green`, which fails unless every other job passed. It has no `paths-ignore`, so every push to main gets a full run on its last commit, CHANGELOG-only pushes included. `release.yml` calls it before publishing.
+- The tag gate refuses a release tag unless `ci.yml` has finished green on that exact commit, the tag is annotated, and `make release-check` passes. A branch and a tag are never pushed together. The hook also refuses a branch push with uncommitted changes, or when the pushed commit is not the checked-out one, because the checks read the files on disk.
 Working rule: main can be red for a few minutes after a push, because tests no longer run before it. A red main is fixed or reverted before any other work in this repo, and nothing is tagged, packed or deployed from a commit that is not green. A red run is cleared only by re-running that run or by a new commit.
 The tag gate is its own commit, separate from the move of the suites, so it can be reverted alone if it proves wrong.
 The release workflow's pin commit gets no CI run (GitHub starts no workflows for pushes made with the workflow token), so a tag on it is refused. The remedy is to start `ci.yml` by hand on main, then tag.
@@ -536,7 +536,7 @@ contract all of them implement):
   working tree, before any tag exists; `install-hooks` points
   `core.hooksPath` at the tracked `.githooks/`; `self-test` runs the new
   checker script's own tests.
-- `.githooks/pre-push` — runs `make check` (the bypass hint that stood here was removed 2026-12-15). Not version-controlled by git itself, hence the
+- `.githooks/pre-push` — runs `make check`. Not version-controlled by git itself, hence the
   tracked directory + `core.hooksPath` indirection.
 - `scripts/preflight-parity.sh` (+ `preflight-parity_test.sh`) — this repo's
   gofmt/build/vet/test/changelog commands are re-typed in the Makefile rather

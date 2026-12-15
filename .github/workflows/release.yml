@@ -1,7 +1,8 @@
 name: release
 
-# Cut a release by pushing a semver tag, e.g.:
-#   git tag v0.2.1 && git push origin v0.2.1
+# Cut a release by pushing an ANNOTATED semver tag (the tag gate refuses a lightweight one):
+# push main, wait for `all green` on that commit, then
+#   git tag -a v0.2.1 -m v0.2.1 && git push origin v0.2.1
 on:
   push:
     tags:
@@ -40,11 +41,8 @@ jobs:
   # invoked here rather than duplicated so the release can never be gated by a
   # weaker check than a routine commit is.
   #
-  # This is what closes the `paths-ignore` hole for this repo. The issuer hit
-  # it twice — it tags a docs-only CHANGELOG commit, so the tagged SHA got no
-  # run and the promote step had to guess a verdict, which promoted a red tree
-  # (`v0.106.0`) and an unverified one (`v0.117.0`). The CLI has no promote
-  # step to teach, so the gate is a dependency instead.
+  # So the tagged tree is always tested before anything publishes: goreleaser
+  # does not start until this job is green, whatever the commit changed.
   test:
     uses: ./.github/workflows/ci.yml
 
