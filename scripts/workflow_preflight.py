@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# VENDORED from claude-config skills/workflow-preflight @ 75ecc67b2274 — edit canonical, not this copy
+# VENDORED from claude-config skills/workflow-preflight @ 54cb895d089b — edit canonical, not this copy
 """workflow-preflight: stop GitHub Actions failures before push (`lint`, `parity`, `refs`, `calls`, `dispatch-check`, `triggers`).
 
 Canonical copy lives in claude-config `skills/workflow-preflight/scripts/`; repos carry a stamped
@@ -25,13 +25,19 @@ PyYAML (stdlib has no YAML parser) and exits 2 without it.
 """
 import argparse
 import datetime
+import fnmatch
 import json
 import os
+import posixpath
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 _here = str(Path(__file__).resolve().parent)
@@ -39,6 +45,7 @@ if _here not in sys.path:
     sys.path.insert(0, _here)
 try:
     from command_calls import (Fatal, yaml, parse_workflow_text, SLUG_RE, repo_slug, GCLOUD_DEPLOY_RE)  # noqa: F401
+    import command_calls as cc
 except ModuleNotFoundError as _e:
     if _e.name != "command_calls":
         raise
@@ -49,7 +56,7 @@ except ModuleNotFoundError as _e:
 CONFIG_NAME = ".workflow-preflight.json"
 TOP_KEYS = {"tools", "toolchain", "toolchain_overrides", "local_gate", "parity_mode", "jobs", "refs", "network", "adopted",
             "triggers", "runners", "caches", "trigger_waivers", "test_jobs", "contract_jobs", "self_callee", "app_keys",
-            "rw_pins"}
+            "rw_pins", "secret_reads"}
 ENTRY_KEYS_LOCAL = {"local", "marker", "paths"}
 ENTRY_KEYS_WAIVER = {"waiver", "reason"}
 WAIVER_KINDS = {"ci-only", "opt-in-slow", "release-only"}
@@ -78,7 +85,13 @@ class NetworkUnavailable(Exception):
 
 def remote_tag_sha(tag):
     """Commit SHA that `tag` of the org repo peels to, or None when the tag does not exist.
-    Raises NetworkUnavailable when ls-remote cannot answer. Tests replace this function."""
+    Raises NetworkUnavailable when ls-remote cannot answer. Tests replace this function. Under `lint` the answer is the one
+    reader ls-remote of the run (READER["tagq"], filled by read_org_tags); the lookup below serves a lone call."""
+    q = READER["tagq"]
+    if q is not None and tag in q["refs"]:
+        if q["status"] != "ok":
+            raise NetworkUnavailable(q["why"])
+        return q["tags"].get(tag)
     try:
         p = subprocess.run(["git", "ls-remote", ORG_URL, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
                            capture_output=True, text=True, timeout=30)
@@ -138,10 +151,13 @@ def load_config(path):
             raise Fatal(f"{path}: adopted must be YYYY-MM-DD")
     sc = cfg.get("self_callee")
     if sc is not None:
-        if (not isinstance(sc, dict) or set(sc) - {"repo", "version_file", "version_key"}
+        if (not isinstance(sc, dict) or set(sc) - {"repo", "version_file", "version_key", "verifier"}
                 or not all(isinstance(sc.get(k), str) and sc[k] for k in ("repo", "version_file"))
-                or not isinstance(sc.get("version_key", "WORKFLOW_VERSION"), str)):
-            raise Fatal(f"{path}: self_callee must be {{\"repo\": \"O/R\", \"version_file\": \"path\"[, \"version_key\": \"NAME\"]}}")
+                or not isinstance(sc.get("version_key", "WORKFLOW_VERSION"), str)
+                or not (isinstance(sc.get("verifier", "x"), str) and sc.get("verifier", "x").strip())
+                or not verifier_splits(sc.get("verifier", "x"))):
+            raise Fatal(f"{path}: self_callee must be {{\"repo\": \"O/R\", \"version_file\": \"path\"[, \"version_key\": \"NAME\"]"
+                        f"[, \"verifier\": \"make target\"]}} (self_callee.verifier must also have balanced quotes)")
     ak = cfg.get("app_keys")
     if ak is not None:
         if (not isinstance(ak, dict) or not ak
@@ -538,7 +554,305 @@ def rw_guard(root, tracked, refs):
     return hits, read, vendored, missing
 
 
+def own_repo(root, strict=True):
+    """The repo THIS clone is: its origin URL first; GITHUB_REPOSITORY only when there is no origin. Both present
+    and different is a Fatal when `strict` (a verifier is configured: a caller's clone run with another repo's env
+    var must not borrow its identity), else the clone is "not own" (None). None when neither says."""
+    origin, env = repo_slug(root), os.environ.get("GITHUB_REPOSITORY")
+    if origin and env and origin.lower() != env.lower():
+        if not strict:
+            return None
+        raise Fatal(f"the clone's origin ({origin}) and GITHUB_REPOSITORY ({env}) disagree about which repo this is")
+    return origin or env or None
+
+
+VERIFIER_TIMEOUT = 120  # seconds; a constant (a config key only when an adopter needs one)
+VERIFIER_MARKER = "WORKFLOW_PREFLIGHT_IN_VERIFIER"
+# make's run-state (an outer -i/-n/-t/-q would make the inner make exit 0 unchecked) plus MAKE (`MAKE=true` turns every
+# `$(MAKE) x` recipe line into `true x`); removing all nine can only make the run stricter
+VERIFIER_ENV_SCRUB = ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEFILES", "MAKEOVERRIDES",
+                      "MAKE_TERMOUT", "MAKE_TERMERR", "MAKE")
+COUNT_LINE_RE = re.compile(r"own-pins-examined: ([0-9]+)")
+CANON_TARGET = r"(?:\.github/workflows/[A-Za-z0-9._-]+\.yml|actions/[A-Za-z0-9._-]+)"
+
+
+def canon_pin_re(repo):
+    """The own-pin shape a verifier reads (stamp_version.py INNER_RE), with the repo exactly as the config writes it."""
+    return re.compile(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*['\"]?" + re.escape(repo) + "/" + CANON_TARGET + r"@[^\s'\"#]+")
+
+
+def verifier_reads(root, p, text):
+    """True when `p` is a file the verifier reads: a `.yml` directly in <root>/.github/workflows with `workflow_call:`."""
+    return p.parent == root / ".github" / "workflows" and p.suffix == ".yml" and "workflow_call:" in text
+
+
+def is_canonical(root, p, text, line, repo):
+    return verifier_reads(root, p, text) and bool(canon_pin_re(repo).match(line))
+
+
+def canonical_count(root, repo):
+    """How many lines of the canonical shape the repo has (any ref form): the number the verifier must report."""
+    d, rx, n = root / ".github" / "workflows", canon_pin_re(repo), 0
+    for p in sorted(d.glob("*.yml")) if d.is_dir() else []:
+        try:
+            text = p.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if verifier_reads(root, p, text):
+            n += sum(1 for ln in text.splitlines() if rx.match(ln))
+    return n
+
+
+class VerifierFacts:
+    """What happened when the verifier ran; `verifier_verdict` turns it into a finding or None."""
+
+    def __init__(self, verifier):
+        self.verifier, self.started, self.timed_out = verifier, False, False
+        self.exit_code, self.seconds, self.output, self.error = None, 0.0, "", ""
+        self.repo, self.deferred, self.shallow = None, None, False
+
+
+def verifier_splits(verifier):
+    """True when `self_callee.verifier` splits into words (an unbalanced quote does not)."""
+    try:
+        shlex.split(verifier)
+    except ValueError:
+        return False
+    return True
+
+
+def kill_group(proc, grace=0):
+    """End the process group `proc` leads. grace 0: SIGKILL at once (the verifier). grace > 0: SIGTERM, wait up to
+    `grace` s for the leader (git removes its lock files on SIGTERM, never on SIGKILL), then SIGKILL for any straggler."""
+    def send(n):
+        try:
+            os.killpg(proc.pid, n)
+        except (ProcessLookupError, PermissionError):
+            pass  # nothing left to kill: an empty group, or only the exited, not yet reaped child (macOS)
+    if grace:
+        send(signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+    send(signal.SIGKILL)
+
+
+def run_group(argv, cwd, env, stdin, stdout, stderr, timeout, grace, pass_fds=()):
+    """Run `argv` in its own session so a timeout, Ctrl-C, SIGTERM or SIGHUP ends the whole process group (spec 3.2),
+    and reap it before returning. Returns (started, exit_code, timed_out, error); never raises for a command that
+    fails. The shared start / arm / kill / reap part of the verifier and the git reader; `grace` is kill_group's."""
+    state = {"armed": False, "sig": None, "proc": None}
+    installed = {}
+    started, exit_code, timed_out, error = False, None, False, ""
+
+    def stop(n):
+        if n == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + n)
+
+    def handler(signum, frame):
+        for s in installed:  # a repeat must not interrupt the clean-up; only our own handler is replaced
+            if signal.getsignal(s) is handler:
+                signal.signal(s, signal.SIG_IGN)
+        if state["sig"] is None:
+            state["sig"] = signum
+        if state["armed"]:
+            kill_group(state["proc"], grace)
+            stop(state["sig"])
+
+    if threading.current_thread() is threading.main_thread():
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            cur = signal.getsignal(s)
+            mine = cur is signal.default_int_handler if s == signal.SIGINT else (
+                cur is not None and cur != signal.SIG_IGN)  # None: installed from C, cannot be put back
+            if mine:  # SIGINT only when it is Python's own; an ignored or caller-set handler stays
+                installed[s] = cur
+        for s in installed:
+            signal.signal(s, handler)
+    try:
+        try:
+            proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+                                    start_new_session=True, pass_fds=pass_fds)
+        except (OSError, ValueError) as e:
+            error = str(e)
+        else:
+            state["proc"] = proc
+            started = True
+            try:
+                state["armed"] = True
+                if state["sig"] is not None:
+                    stop(state["sig"])
+                try:
+                    exit_code = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+            finally:
+                kill_group(proc, grace)
+                proc.wait()
+                state["armed"] = False
+    finally:
+        try:
+            proc = state["proc"]
+            if proc is not None and proc.returncode is None:  # a raise skipped the inner clean-up: nothing may linger
+                kill_group(proc, grace)
+                proc.wait()
+                state["armed"] = False
+        finally:
+            for s, old in installed.items():
+                signal.signal(s, old)
+    if state["sig"] is not None:
+        stop(state["sig"])
+    return started, exit_code, timed_out, error
+
+
+def run_verifier(root, verifier, env=None):
+    """Run the configured verifier once: no shell, cwd = the repo root, stdin /dev/null, output into a temp file, in its
+    own session so a timeout, Ctrl-C, SIGTERM or SIGHUP kills the whole process group (spec 3.2). Never raises for a
+    verifier that fails: the outcome is in the returned facts."""
+    argv = shlex.split(verifier)
+    if not argv:
+        raise Fatal("self_callee.verifier is empty")
+    child_env = {k: v for k, v in (os.environ if env is None else env).items() if k not in VERIFIER_ENV_SCRUB}
+    child_env[VERIFIER_MARKER] = "1"
+    facts = VerifierFacts(verifier)
+    with tempfile.TemporaryFile() as out:
+        t0 = time.monotonic()
+        facts.started, facts.exit_code, facts.timed_out, facts.error = run_group(
+            argv, root, child_env, subprocess.DEVNULL, out, subprocess.STDOUT, VERIFIER_TIMEOUT, 0)
+        facts.seconds = time.monotonic() - t0
+        out.seek(0)
+        facts.output = out.read().decode("utf-8", errors="replace")
+    return facts
+
+
+def verifier_tail(output):
+    lines = [ln for ln in output.splitlines()]
+    if not any(ln.strip() for ln in lines):
+        return "    | (no output)"
+    return "\n".join("    | " + ln for ln in lines[-20:])
+
+
+def verifier_verdict(facts, expected_count):
+    """None when the verifier passed and counted `expected_count` pins; else the VERIFIER_FAILED finding text."""
+    n = facts.deferred if facts.deferred is not None else expected_count
+    where = f" into {facts.repo}" if facts.repo else ""
+    head = f"VERIFIER_FAILED `{facts.verifier}`"
+    nopass = f"{n} own SHA pin(s){where} have no passing check."
+    if not facts.started:
+        return f"{head} could not be started ({facts.error}); {nopass}"
+    if facts.timed_out:
+        return (f"{head} did not finish within {VERIFIER_TIMEOUT}s and was killed with its child processes; {nopass} "
+                f"Its last lines:\n{verifier_tail(facts.output)}")
+    if facts.exit_code != 0:
+        msg = (f"{head} exited {facts.exit_code} after {facts.seconds:.1f}s; {nopass} Its last lines:\n"
+               f"{verifier_tail(facts.output)}")
+        if facts.shallow:
+            msg += ("\n    This clone is SHALLOW. If the verifier reads history or tags, that is the cause. In CI give "
+                    "this job a full\n    clone: `fetch-depth: 0` under `with:` of its actions/checkout step. Locally: "
+                    "`git fetch --unshallow --tags`.")
+        return msg
+    counts = []
+    for ln in facts.output.splitlines():
+        m = COUNT_LINE_RE.fullmatch(ln.rstrip())
+        if m:
+            counts.append(int(m.group(1)))
+    if len(counts) != 1:
+        return (f"{head} exited 0 but printed no `own-pins-examined: N` line (or more than one); {nopass} A verifier "
+                f"prints that line only when every own pin it examined passed. So it did not run, or it failed and the "
+                f"failure was ignored (a `-` recipe prefix, `.IGNORE`, `-i`, `|| true`), or it does not print the line. "
+                f"Its last lines:\n{verifier_tail(facts.output)}")
+    if counts[0] != expected_count:
+        return (f"{head} exited 0 and examined {counts[0]} own pins, but this repo has {expected_count} of the canonical "
+                f"shape (`O/R/.github/workflows/X.yml@...` or `O/R/actions/X@...` in a `workflow_call` workflow); the "
+                f"verifier and workflow-preflight disagree on what an own pin is. Its last lines:\n"
+                f"{verifier_tail(facts.output)}")
+    return None
+
+
+def shallow_clone(root):
+    try:
+        p = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-shallow-repository"], capture_output=True,
+                           text=True, timeout=30, env=rw_git_env())
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return p.returncode == 0 and p.stdout.strip() == "true"
+
+
+def self_pin_check(root, scope, n_deferred, shape_pins, memo=None):
+    """Run the verifier once for `n_deferred` own pins. Returns (findings, notes). Fatal when lint/calls were
+    re-entered by the verifier itself. `memo` (one dict per `lint` process): the first call stores what it ran; a later
+    call in the same process reuses it (Option R: the verifier runs once per lint, not once per stage) and still
+    compares the count with its own rule, reporting a failure only once."""
+    repo, verifier = scope
+    if os.environ.get(VERIFIER_MARKER):
+        raise Fatal(f"self_callee.verifier `{verifier}` runs workflow-preflight itself (lint/calls were re-entered "
+                    f"while it ran); name a command that does not call lint or calls")
+    expected = canonical_count(root, repo)
+    if memo is not None and memo.get("facts") is not None:
+        facts = memo["facts"]
+        facts.deferred = n_deferred
+        verdict = verifier_verdict(facts, expected)
+        findings, notes = ([verdict] if verdict and not memo["failed"] else []), []
+        if not verdict:
+            notes.append(f"{n_deferred} own SHA pin(s) into {repo} not tag-checked here: `{verifier}` exited 0 and examined "
+                         f"{expected} of {expected} canonical own pins (the run above, not re-run)")
+        return findings, notes
+    facts = run_verifier(root, verifier)
+    facts.repo, facts.deferred = repo, n_deferred
+    if facts.started and not facts.timed_out and facts.exit_code != 0:
+        facts.shallow = shallow_clone(root)
+    verdict = verifier_verdict(facts, expected)
+    if memo is not None:
+        memo["facts"], memo["failed"] = facts, verdict is not None
+    findings, notes = ([verdict], []) if verdict else ([], [
+        f"{n_deferred} own SHA pin(s) into {repo} not tag-checked here: `{verifier}` exited 0 and examined "
+        f"{expected} of {expected} canonical own pins ({facts.seconds:.1f}s)"])
+    if shape_pins:
+        notes.append(self_pin_check_shape_note(repo, shape_pins))
+    return findings, notes
+
+
+def self_pin_check_shape_note(repo, shape_pins):
+    shown = ", ".join(f"{w} ({why})" for w, why in shape_pins[:5])
+    more = f", +{len(shape_pins) - 5} more" if len(shape_pins) > 5 else ""
+    return (f"{len(shape_pins)} own pin(s) into {repo} are outside the shape `self_callee.verifier` covers and "
+            f"were tag-checked like any other pin: {shown}{more}")
+
+
+def self_pin_scope(root, cfg):
+    """(repo, verifier) when the config names a verifier for pins into the repo's OWN repository, else None.
+    Raises Fatal when the repo is not the clone's own (a caller cannot copy the setting to switch the tag
+    check off for its pins of another repo)."""
+    sc = cfg.get("self_callee")
+    if not sc or not sc.get("verifier"):
+        return None
+    me = own_repo(root)
+    if not me or me.lower() != sc["repo"].lower():
+        raise Fatal(f"self_callee.verifier is accepted only from the repo it names: self_callee.repo is {sc['repo']} "
+                    f"but this clone's own repo is {me or 'unknown (no origin URL, no GITHUB_REPOSITORY)'}")
+    return sc["repo"], sc["verifier"]
+
+
+def local_commit_text(root, sha, rel):
+    """Text of `rel` at commit `sha` read from the clone, or None when the clone does not have both."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        # `SHA^{commit}` peels a tag object to its commit, so the sha must resolve to ITSELF: only a commit does
+        v = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+                           capture_output=True, text=True, timeout=30, env=env)
+        if v.returncode != 0 or v.stdout.strip() != sha:
+            return None
+        p = subprocess.run(["git", "-C", str(root), "show", f"{sha}:{rel}"], capture_output=True, text=True,
+                           timeout=30, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
 def cmd_lint(root, cfg, args):
+    scope = self_pin_scope(root, cfg)
+    n_deferred = 0
     rw = cfg.get("rw_pins")
     if "rw_pins" in cfg:
         errors, no_reason = validate_rw_pins(rw)
@@ -577,10 +891,12 @@ def cmd_lint(root, cfg, args):
         findings += [f"ACTIONLINT {ln}" for ln in p.stdout.splitlines() if re.match(r"^\S+:\d+:\d+: ", ln)]
 
     uses = checked = 0
-    to_verify, rw_refs = [], []
+    to_verify, rw_refs, shape_pins = [], [], []
 
-    def org_ref(src, rel, n, line, target, path, ref):
+    def org_ref(src, rel, n, line, target, path, ref, kind="file"):
+        # kind: "canon" = an own pin of the shape the verifier reads; else why it is not ("shape" or "file")
         """One ref into the org repo: the form rule (exact tag, or SHA + `# vX.Y.Z`), and a record for the pin pass."""
+        nonlocal n_deferred
         where = f"{rel}:{n}"
         rec = {"src": src, "file": rel, "line": n, "where": where, "rw": path[len(ORG_REPO) + 1:], "tag": None, "sha": None}
         rw_refs.append(rec)
@@ -595,10 +911,17 @@ def cmd_lint(root, cfg, args):
             findings.append(f"NO_TAG_COMMENT {where}: {target} is a SHA pin without a `# vX.Y.Z` comment naming its tag")
         else:
             rec["tag"], rec["sha"] = c.group(1), ref
-            to_verify.append((where, target, ref, c.group(1)))
+            if scope and kind == "canon":
+                n_deferred += 1  # an own pin of the canonical shape: the repo's verifier checks it, not the comment tag
+            else:
+                if scope and (path.lower() + "/").startswith(scope[0].lower() + "/"):
+                    shape_pins.append((where, kind))
+                to_verify.append((where, target, ref, c.group(1)))
 
     for f in files:
-        for n, line in enumerate(f.read_text().splitlines(), 1):
+        text = f.read_text()
+        reads = bool(scope) and verifier_reads(root, f, text)
+        for n, line in enumerate(text.splitlines(), 1):
             m = USES_RE.match(line)
             if not m or line.lstrip().startswith("#"):
                 continue
@@ -608,7 +931,8 @@ def cmd_lint(root, cfg, args):
             where = f"{f.relative_to(root)}:{n}"
             if (path.lower() + "/").startswith(ORG_REPO + "/"):
                 checked += 1
-                org_ref("wf", str(f.relative_to(root)), n, line, target, path, ref)
+                kind = "file" if not reads else ("canon" if canon_pin_re(scope[0]).match(line) else "shape")
+                org_ref("wf", str(f.relative_to(root)), n, line, target, path, ref, kind)
                 continue
             if path.startswith(("./", "docker://")) or "/.github/workflows/" in path:
                 continue
@@ -637,6 +961,12 @@ def cmd_lint(root, cfg, args):
                 if (path.lower() + "/").startswith(ORG_REPO + "/"):
                     org_ref("act", rel, n, line, m.group(1), path, ref)
     notes, resolved, offline_why = [], {}, None
+    memo = {}  # what the verifier did, for the calls stage below (Option R: it runs once per lint)
+    if to_verify and not args.offline:  # one reader ls-remote answers every comment tag (plan 5.3); the calls stage reuses it
+        reader_begin(root)
+        READER["tagq"] = read_org_tags([t for _, _, _, t in to_verify])
+        if READER["tagq"]["status"] == "ok":
+            memo["prior"] = {ORG_REPO: {"refs": READER["tagq"]["refs"], "tags": READER["tagq"]["tags"]}}
     for where, target, sha, tag in to_verify:
         if tag not in resolved and offline_why is None and not args.offline:
             try:
@@ -653,8 +983,17 @@ def cmd_lint(root, cfg, args):
         print(f"WARNING: tag/SHA NOT verified (offline): {len(to_verify)} SHA pin(s) into {ORG_REPO} "
               f"were not checked against their # vX.Y.Z tag"
               + ("" if args.offline else f" ({offline_why})"))
+        if in_ci() and offline_why is not None:  # Q4 (owner 2026-12-13): in CI an unreachable tag-comment check is a failure
+            findings.append(f"CANNOT-VERIFY tag/SHA: {len(to_verify)} SHA pin(s) into {ORG_REPO} could not be checked against "
+                            f"their # vX.Y.Z tag ({offline_why}); in CI this is a failure, not a skip")
     elif to_verify:
         notes.append(f"{len(to_verify)} tag/SHA pin(s) into {ORG_REPO} verified against the remote")
+    if n_deferred:
+        v_findings, v_notes = self_pin_check(root, scope, n_deferred, shape_pins, memo)
+        findings += v_findings
+        notes += v_notes
+    elif shape_pins:
+        notes.append(self_pin_check_shape_note(scope[0], shape_pins))
     summary = f"examined: {len(files)} workflows, {uses} uses: lines ({checked} third-party checked)"
     warns, examined, what = [], len(files) and uses, "uses: lines"
     if "rw_pins" in cfg:
@@ -680,7 +1019,14 @@ def cmd_lint(root, cfg, args):
                     f"{len(rw_refs) - len(usable)} unresolved), {st['groups']} groups, {st['holds']} holds covering "
                     f"{st['held']} refs, {st['ungrouped']} ungrouped, {read} test files read "
                     f"({vendored} vendored skipped, {missing + missing_actions} missing)")
-    return finish(findings, warns, summary, notes=notes, examined=examined, what=what)
+    # The calls stage (owner 2026-12-13, Q1 A): after lint's own checks, whatever their result, in this process.
+    emit(findings, warns, summary, notes)
+    stage = calls_stage(root, args, cfg, memo)
+    emit(stage["findings"], stage["warns"], stage["summary"], stage["notes"], stage["tail"])
+    every = findings + stage["findings"]
+    rc = verdict_line(every, warns + stage["warns"], examined if not examined else stage["examined"],
+                      what if not examined else "calls")
+    return 2 if any(f.startswith("CANNOT-VERIFY") for f in every) else rc
 
 
 # ---------------------------------------------------------------- parity
@@ -1359,12 +1705,279 @@ def fetch_callee_text(gh, repo, path, sha):
     return p.stdout
 
 
-def job_uses_lines(text):
+# --- The git reader (plan 2026-12-13, 5.3): public callees are read with `git`, no login -------------------------
+CALLEE_BASE_URL = "https://github.com"  # a callee repo's URL is CALLEE_BASE_URL + "/" + repo; tests point it at file://
+STORE_LOCK_WAIT = 60  # seconds to wait for the store lock; tests shorten it
+READER_TIMEOUT = 30  # seconds per git operation (the value the tag lookup has always used)
+READER_GRACE = 5  # a timed-out or interrupted git gets SIGTERM, then this many seconds, then SIGKILL
+READER = {"root": None, "env": None, "tagq": None}  # set by reader_begin: the repo root and the reader's git environment, per run
+LOCK_FAILURE_RE = re.compile(r"Unable to create '[^']*\.lock'|Another git process seems to be running|cannot lock ref")
+NOT_OUR_REF_RE = re.compile(r"not our ref ([0-9a-f]{40})")
+TAG_SHAPE_RE = re.compile(r"v\d[\w.\-]*")  # what resolve_ref treats as a tag; any other non-SHA ref may be a branch
+
+
+def in_ci():
+    """CI = GITHUB_ACTIONS=true or CI=true (plan 5.2): the one place that decides it."""
+    return any(os.environ.get(v, "").lower() == "true" for v in ("GITHUB_ACTIONS", "CI"))
+
+
+def classify_git_failure(stderr):
+    """What a failed reader git call means: "refused" (a private callee, or one that does not exist: GitHub does not say
+    which; git asks for a login nothing answers), "not_our_ref" (the repo answers but does not have that commit), "lock" (a
+    git lock file in the store is in the way), else "unreachable" (no network, a timeout, anything unknown)."""
+    if re.search(r"Authentication failed|could not read Username|Repository not found|repository '[^']*' not found", stderr, re.I):
+        return "refused"
+    if "not our ref" in stderr:
+        return "not_our_ref"
+    if LOCK_FAILURE_RE.search(stderr):
+        return "lock"
+    return "unreachable"
+
+
+def reader_begin(root):
+    """Start of a `calls` run: remember the root; the reader's environment is built again for every run."""
+    READER["root"], READER["env"], READER["tagq"] = Path(root), None, None
+
+
+def reader_dir():
+    root = READER["root"]
+    if root is None:
+        raise Fatal("the git reader was used before reader_begin(root)")
+    return root / ".scratch" / "workflow-preflight"
+
+
+def reader_store():
+    return reader_dir() / "git"
+
+
+def reader_env():
+    """The environment of every reader git call: the hook scrub of rw_git_env, no token, no agent, no global or system
+    config, no prompt, git's messages in English (they are read)."""
+    if READER["env"] is None:
+        env = rw_git_env()
+        for n in [k for k in env if k in ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+                  or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+            del env[n]
+        no_prompt = shutil.which("true") or "true"
+        env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", GIT_TERMINAL_PROMPT="0",
+                   GCM_INTERACTIVE="never", LC_ALL="C", GIT_ASKPASS=no_prompt, SSH_ASKPASS=no_prompt,
+                   GIT_CEILING_DIRECTORIES=str(READER["root"]))  # a run in .scratch must not find the consumer's own repo
+        READER["env"] = env
+    return READER["env"]
+
+
+def reader_git(args, git_dir=False, stdin_text=None, lock_fd=None):
+    """One reader git call. Returns (rc, stdout, stderr, why): `why` is "" unless git did not run to its end (a timeout, which
+    ended it with SIGTERM first, or a program that would not start). No automatic gc or maintenance: it could hold a git
+    lock after the reader is done, which the store lock must be able to rule out."""
+    cwd = reader_dir()
+    cwd.mkdir(parents=True, exist_ok=True)
+    argv = ["git", "-c", "credential.helper=", "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+    argv += [f"--git-dir={reader_store()}"] if git_dir else []
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
+        if stdin_text is not None:
+            inp.write(stdin_text.encode())
+            inp.seek(0)
+        stdin = inp if stdin_text is not None else subprocess.DEVNULL
+        started, rc, timed_out, error = run_group(argv + list(args), cwd, reader_env(), stdin, out, err, READER_TIMEOUT,
+                                                  READER_GRACE, pass_fds=(lock_fd,) if lock_fd is not None else ())
+        out.seek(0)
+        err.seek(0)
+        stdout, stderr = out.read().decode("utf-8", "replace"), err.read().decode("utf-8", "replace")
+    if not started:
+        return None, "", "", f"cannot run git: {error}"
+    if timed_out:
+        return None, stdout, stderr, f"git {args[0]} did not answer within {READER_TIMEOUT}s"
+    return rc, stdout, stderr, ""
+
+
+def reader_first_line(stderr, rc):
+    return (stderr.strip().splitlines() or [f"git exited {rc}"])[0]
+
+
+def store_readable(shas, lock_fd=None):
+    """The subset of `shas` whose commit AND tree the store can read now (no network). `lock_fd`: the store lock, when the
+    caller holds it, goes to the git like every other git run under it."""
+    if not shas or not reader_store().is_dir():
+        return set()
+    rc, out, _, why = reader_git(["cat-file", "--batch-check"], git_dir=True, stdin_text="".join(f"{s}^{{tree}}\n" for s in shas),
+                                lock_fd=lock_fd)
+    if why or rc != 0:
+        return set()
+    return {s for s, ln in zip(shas, out.splitlines()) if not ln.endswith("missing")}
+
+
+def take_store_lock(path):
+    """Exclusive flock on `path`, polled for STORE_LOCK_WAIT seconds. Returns the open descriptor, or None. The descriptor is
+    passed to every git started under the lock and is released only by closing it (never LOCK_UN, which would free the lock
+    for a still-living git too), so the lock outlives a reader that is killed for as long as its git lives."""
+    import fcntl
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    deadline = time.monotonic() + STORE_LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.1)
+
+
+def reader_fresh_store(fd):
+    """Under the store lock: make sure the store is a usable bare repo, removing what is in the way. "" or the reason."""
+    store = reader_store()
+    if store.is_dir():
+        rc, out, _, why = reader_git(["rev-parse", "--is-bare-repository"], git_dir=True, lock_fd=fd)
+        if not why and rc == 0 and out.strip() == "true":
+            return ""
+    if store.is_symlink() or store.is_file():
+        store.unlink()
+    elif store.exists():
+        shutil.rmtree(store, ignore_errors=True)
+    rc, out, err, why = reader_git(["init", "-q", "--bare", str(store)], lock_fd=fd)
+    return why or ("" if rc == 0 else f"cannot create the store: {reader_first_line(err, rc)}")
+
+
+def reader_fetch(url, shas, fd):
+    """Fetch `shas` (one `--depth 1` fetch, a ref refs/pins/<sha> for each so no gc can drop them). `not our ref` names the one
+    commit git stopped at: it is recorded as missing, dropped, and the rest fetched again, at most one round per commit.
+    Returns (missing, kind, why): kind "" when the fetch worked, else "refused", "lock" or "unreachable"."""
+    missing, want = [], list(shas)
+    for _ in range(len(want) + 1):
+        if not want:
+            return missing, "", ""
+        rc, _, err, why = reader_git(["fetch", "--quiet", "--depth", "1", "--no-tags", url] + [f"{s}:refs/pins/{s}" for s in want],
+                                     git_dir=True, lock_fd=fd)
+        if why:
+            return missing, "unreachable", why
+        if rc == 0:
+            return missing, "", ""
+        kind = classify_git_failure(err)
+        if kind == "not_our_ref":
+            m = NOT_OUR_REF_RE.search(err)
+            if not m or m.group(1) not in want:
+                return missing, "unreachable", reader_first_line(err, rc)
+            missing.append(m.group(1))
+            want.remove(m.group(1))
+            continue
+        return missing, kind, reader_first_line(err, rc)
+    return missing, "unreachable", "the missing-commit loop did not end"
+
+
+def reader_tag_map(url, refs):
+    """One reader `git ls-remote` for `refs` of `url`. Returns (kind, why, tags): kind "" | "refused" | "unreachable";
+    tags maps each ref that exists to its commit sha (a tag peels to its commit)."""
+    pats = []
+    for r in refs:
+        pats += [f"refs/tags/{r}", f"refs/tags/{r}^{{}}"] + ([] if TAG_SHAPE_RE.fullmatch(r) else [f"refs/heads/{r}"])
+    rc, out, err, why = reader_git(["ls-remote", url] + pats)
+    if why or rc != 0:
+        kind = "unreachable" if why else classify_git_failure(err)
+        return ("refused" if kind == "refused" else "unreachable"), why or reader_first_line(err, rc), {}
+    found, tags = {}, {}
+    for ln in out.splitlines():
+        sha, _, ref = ln.partition("\t")
+        found[ref.strip()] = sha.strip()
+    for r in refs:
+        sha = found.get(f"refs/tags/{r}^{{}}") or found.get(f"refs/tags/{r}") or (
+            None if TAG_SHAPE_RE.fullmatch(r) else found.get(f"refs/heads/{r}"))
+        if sha:
+            tags[r] = sha
+    return "", "", tags
+
+
+def read_org_tags(tags):
+    """What lint's `# vX.Y.Z` comment check asks: where the tags `tags` of the org repo point, in ONE reader ls-remote (the
+    reader's environment, its timeout). Returns {"status": "ok" | "refused" | "unreachable", "why", "tags", "refs"}; the calls
+    stage that follows reuses it (`prior` of read_callees), so the org repo is asked once per lint."""
+    refs = sorted(set(tags))
+    kind, why, found = reader_tag_map(f"{CALLEE_BASE_URL}/{ORG_URL.rpartition('github.com/')[2]}", refs)
+    return {"status": kind or "ok", "why": why, "tags": found, "refs": set(refs)}
+
+
+def read_callees(repo, tags, shas, prior=None):
+    """Read what the calls into one callee repo need, once per run (plan 5.3). `tags`: ref names the calls use (tags; a ref
+    that is no tag shape may be a branch); `shas`: commits they pin. One `git ls-remote` for the refs, one `git fetch` for every
+    commit the local store cannot read, into a bare repo under <root>/.scratch/workflow-preflight/git. Returns a dict:
+    status "ok" | "refused" (private, or not existing: go through gh) | "unreachable", with `why`; `tags` (ref -> commit sha; a
+    ref not in the map does not exist); `missing` (commits the repo answered `not our ref` for)."""
+    res = {"status": "ok", "why": "", "tags": {}, "missing": []}
+    url = f"{CALLEE_BASE_URL}/{repo}"
+
+    def fail(kind, why):
+        res.update(status=kind, why=why, tags={}, missing=[])
+        return res
+    refs = sorted(set(tags))
+    known = (prior or {}).get("refs", set())  # refs an earlier ls-remote of this run (lint's tag-comment check) already answered
+    res["tags"].update((prior or {}).get("tags", {}))
+    ask = [r for r in refs if r not in known]
+    if ask:
+        kind, why, found = reader_tag_map(url, ask)
+        if kind:
+            return fail(kind, why)
+        res["tags"].update(found)
+    wanted = sorted(set(shas) | set(res["tags"].values()))
+    need = [s for s in wanted if s not in store_readable(wanted)]
+    if not need:
+        return res
+    fd = take_store_lock(reader_dir() / "git.lock")
+    if fd is None:
+        return fail("unreachable", f"the store lock {reader_dir() / 'git.lock'} was not free within {STORE_LOCK_WAIT}s "
+                                   f"(another run is fetching, or a git it started is still alive)")
+    try:
+        for stale in reader_store().glob("**/*.lock") if reader_store().is_dir() else []:
+            try:  # safe only here: holding the store lock means no git of any reader is alive in the store
+                stale.unlink()
+            except OSError:
+                pass
+        why = reader_fresh_store(fd)
+        if why:
+            return fail("unreachable", why)
+        need = [s for s in need if s not in store_readable(need, fd)]  # another run may have fetched them while we waited
+        for attempt in (1, 2):
+            missing, kind, why = reader_fetch(url, need, fd)
+            if kind == "lock" and attempt == 1:  # a lock file the sweep could not see: rebuild the store, try once more
+                shutil.rmtree(reader_store(), ignore_errors=True)
+                why = reader_fresh_store(fd)
+                if why:
+                    return fail("unreachable", why)
+                continue
+            if kind:
+                return fail("refused" if kind == "refused" else "unreachable", why)
+            res["missing"] += missing
+            fetched = [s for s in need if s not in missing]
+            have = store_readable(fetched, fd)
+            bad = [s for s in fetched if s not in have]
+            if bad and attempt == 1:  # believed held but unreadable: fetch it again, once
+                for s in bad:
+                    reader_git(["update-ref", "-d", f"refs/pins/{s}"], git_dir=True, lock_fd=fd)
+                need = bad
+                continue
+            if bad:
+                return fail("unreachable", f"the store cannot read {bad[0]} after fetching it twice")
+            break
+    finally:
+        os.close(fd)  # the only release: a git that outlives us keeps the lock through its own copy of the descriptor
+    return res
+
+
+def callee_file(repo, sha, path):
+    """Text of `path` at commit `sha` from the local store, or None when that commit has no such path. No network operation."""
+    if not reader_store().is_dir():
+        return None
+    rc, out, _, why = reader_git(["cat-file", "blob", f"{sha}:{path}"], git_dir=True)
+    return out if not why and rc == 0 else None
+
+
+def job_uses_lines(text, numbered=False):
     """[(job id, raw line, uses value)] for each job-level `uses:` of a reusable workflow, read from the raw
     text (indentation-scoped, so `uses:` inside a `run: |` block or a step is not one). A flow-style job
     (`a: {uses: ...}`) is not seen, which the calls self-check reports as a count mismatch."""
     out, in_jobs, jind, jid, cind = [], False, None, None, None
-    for ln in text.splitlines():
+    for lineno, ln in enumerate(text.splitlines(), 1):
         s = ln.strip()
         if not s or s.startswith("#"):
             continue
@@ -1386,7 +1999,7 @@ def job_uses_lines(text):
             cind = ind
         m = USES_RE.match(ln) if ind == cind and not s.startswith("-") else None
         if m and ".github/workflows/" in m.group(1):
-            out.append((jid, ln, m.group(1)))
+            out.append((jid, ln, m.group(1), lineno) if numbered else (jid, ln, m.group(1)))
     return out
 
 
@@ -1417,24 +2030,26 @@ def reusable_calls(wfs):
     """Every job-level `uses:` that names a reusable workflow, with the tag comment on ITS OWN line."""
     out = []
     for w in wfs:
-        lines = job_uses_lines(w["text"])
+        lines = job_uses_lines(w["text"], numbered=True)
         raw = raw_with_strings(w["text"])
         for jid, job in w["jobs"].items():
             u = job.get("uses") if isinstance(job, dict) else None
             if not isinstance(u, str) or ".github/workflows/" not in u:
                 continue
-            comment = None
-            for j, ln, v in lines:
+            comment = raw_line = lineno = None
+            for j, ln, v, num in lines:
                 if j == str(jid) and v == u:
                     c = TAG_COMMENT_RE.search(ln)
                     comment = c.group(1) if c else None
+                    raw_line, lineno = ln, num
                     break
             wth = dict(job.get("with")) if isinstance(job.get("with"), dict) else {}
             for k, s in raw.get(str(jid), {}).items():
                 if k in wth:
                     wth[k] = s
             out.append({"wf": w["name"], "job": jid, "uses": u, "comment": comment,
-                        "with": wth, "passed": job.get("secrets")})
+                        "with": wth, "passed": job.get("secrets"),
+                        "path": w.get("path"), "text": w["text"], "raw": raw_line, "lineno": lineno})
     return out
 
 
@@ -1469,10 +2084,26 @@ def contract_of(text, label):
             "declared": {str(k): (v if isinstance(v, dict) else {}) for k, v in declared_in.items()}}
 
 
-def self_callee_text(root, sc, gh, repo, fpath, ref):
+def self_callee_text(root, sc, gh, repo, fpath, ref, resolver=None):
     """Working-tree text of a callee that is in the repo's own repository, pinned at the repo's NEXT version
     (its stamp), whose tag is not cut yet; else None (the real check runs). Owner ruling 2026-12-05.
     Raises CalleeUnavailable('cannot') when the version file or the tag lookup cannot be read."""
+    text = next_version_text(root, sc, repo, fpath, ref)
+    if text is None:
+        return None
+    try:
+        (resolver or resolve_ref)(gh, repo, ref)
+    except CalleeUnavailable as e:
+        if e.kind == "bad_ref":
+            return text  # the tag does not exist yet
+        raise
+    return None  # the tag exists: check the real one
+
+
+def next_version_text(root, sc, repo, fpath, ref):
+    """The working-tree text of a callee in the repo's own repository pinned at the repo's NEXT version (its stamp), or None
+    when the call is not that (the first three conditions of `self_callee_text`; no network). Raises
+    CalleeUnavailable('cannot') when the version file cannot be read."""
     if sc is None or repo.lower() != sc["repo"].lower():
         return None
     vf = root / sc["version_file"]
@@ -1489,13 +2120,7 @@ def self_callee_text(root, sc, gh, repo, fpath, ref):
     f = (root / fpath).resolve()
     if root.resolve() not in f.parents or not f.is_file():
         return None
-    try:
-        resolve_ref(gh, repo, ref)
-    except CalleeUnavailable as e:
-        if e.kind == "bad_ref":
-            return f.read_text()  # the tag does not exist yet
-        raise
-    return None  # the tag exists: check the real one
+    return f.read_text()
 
 
 # --- App-key recipients (config `app_keys`) -------------------------------------------------------
@@ -1652,21 +2277,37 @@ def app_key_findings(where, uses, callee_text, call, app_keys, load, same_org):
     return out, []
 
 
-def cmd_calls(root, args):
-    cfg_path = Path(args.config) if args.config else root / CONFIG_NAME
-    cfg_loaded = load_config(cfg_path) if cfg_path.is_file() else {}
+LAPTOP_FIX_LINES = ("  fix: check the network (git must reach https://github.com); for a private callee: gh auth status",
+                    "  by hand, to see what can be checked without the network: workflow_preflight.py lint --offline",
+                    "  there is no bypass: this push waits until GitHub can be read")
+CI_TOKEN_FIX = "  fix: this callee is not public; give the step a read-only token:  env: GH_TOKEN: ${{ github.token }}"
+
+
+def calls_stage(root, args, cfg_loaded, memo=None):
+    """The `calls` check (reusable-workflow contracts: ref, inputs, secrets) as data: a dict of findings, warns, notes, tail
+    (lines that follow the findings), summary and examined. `lint` runs it as its last stage and passes `memo` (its verifier
+    record): lint has then already tag-checked every `# vX.Y.Z` comment and run the verifier. Read order for a remote call
+    (plan 5.3): the clone, the working-tree next version, then the git reader, one read per callee repo."""
+    in_lint = memo is not None
     sc = cfg_loaded.get("self_callee")
+    scope = self_pin_scope(root, cfg_loaded)
+    me = own_repo(root, strict=bool(scope)) if sc else None
+    own_sc = bool(sc and me and me.lower() == sc["repo"].lower())  # pins into the clone's own repo
     app_keys = cfg_loaded.get("app_keys") or {}
-    n_next = 0
+    offline, ci = bool(args.offline), in_ci()
+    n_next = n_deferred = n_clone = n_off = 0
+    shape_pins = []
     wfs = load_workflows(root)
     caller_org = ((args.repo or repo_slug(root) or "").split("/")[0]).lower()
     gh = args.gh or os.environ.get("WORKFLOW_PREFLIGHT_GH") or shutil.which("gh")
     calls = reusable_calls(wfs)
-    findings, warns, notes = [], [], []
+    findings, warns, notes, tail = [], [], [], []
     contracts, cache_dir = {}, root / ".scratch" / "workflow-preflight"
     n_local = n_remote = 0
-    tag_cache = {}
-    for c in calls:
+    tag_cache, resolved, down, unread = {}, {}, {}, []
+    reader_begin(root)
+    items, groups = [], {}
+    for c in calls:  # pass 1: the form rules, the clone, the next-version candidate; what each callee repo must be asked
         where = f"{c['wf']}:{c['job']}"
         uses = c["uses"]
         path, _, ref = uses.partition("@")
@@ -1676,54 +2317,164 @@ def cmd_calls(root, args):
         n_remote += 1
         parts = path.split("/")
         repo = "/".join(parts[:2])
-        fpath = "/".join(parts[2:])
-        callee_org = parts[0].lower()
         is_org = (path.lower() + "/").startswith(ORG_REPO + "/")
         is_sha = bool(re.fullmatch(r"[0-9a-f]{40}", ref))
+        pre = []
         if is_org and ref == "v1":
-            findings.append(f"LEGACY_ALIAS {where}: {uses} pins the frozen v1 alias; pin an exact vX.Y.Z")
+            pre.append(f"LEGACY_ALIAS {where}: {uses} pins the frozen v1 alias; pin an exact vX.Y.Z")
         elif is_org and not (TAG_RE.fullmatch(ref) or is_sha):
-            findings.append(f"UNPINNED {where}: {uses} must be an exact tag vX.Y.Z or a 40-hex SHA with a # vX.Y.Z comment")
+            pre.append(f"UNPINNED {where}: {uses} must be an exact tag vX.Y.Z or a 40-hex SHA with a # vX.Y.Z comment")
         elif not is_org and not (is_sha or re.fullmatch(r"v\d+(\.\d+){0,2}", ref)):
-            findings.append(f"UNPINNED {where}: {uses} is not a tag or a full commit SHA")
-        if is_org and is_sha and c["comment"]:
-            try:
-                if c["comment"] not in tag_cache:
-                    tag_cache[c["comment"]] = remote_tag_sha(c["comment"])
-                if tag_cache[c["comment"]] != ref:
-                    findings.append(f"TAG_SHA_MISMATCH {where}: {c['comment']} "
-                                    + (f"points at {tag_cache[c['comment']]}" if tag_cache[c["comment"]] else "does not exist")
-                                    + f", but the pin is {ref}")
-            except NetworkUnavailable as e:
-                warns.append(f"WARNING: tag/SHA NOT verified (offline) {where}: {e}")
+            pre.append(f"UNPINNED {where}: {uses} is not a tag or a full commit SHA")
+        canon = bool(scope and c["raw"] is not None and c["path"] is not None
+                     and is_canonical(root, c["path"], c["text"], c["raw"], scope[0]))
+        cmt = None
+        if is_org and is_sha and c["comment"] and canon:
+            n_deferred += 1  # an own pin of the canonical shape: the repo's verifier checks it, not the comment tag
+        elif is_org and is_sha and c["comment"]:
+            if scope and repo.lower() == scope[0].lower():
+                reads = c["path"] is not None and verifier_reads(root, c["path"], c["text"])
+                shape_pins.append((f"{c['path'].relative_to(root)}:{c['lineno']}" if c["path"] is not None else where,
+                                   "shape" if reads else "file"))
+            cmt = None if in_lint else c["comment"]  # lint has checked this comment already
+        it = {"c": c, "where": where, "uses": uses, "path": path, "ref": ref, "repo": repo, "fpath": "/".join(parts[2:]),
+              "callee_org": parts[0].lower(), "is_sha": is_sha, "pre": pre, "cmt": cmt, "err": None, "nv": None, "clone": None}
         try:
-            text = self_callee_text(root, sc, gh, repo, fpath, ref)
-            if text is not None:
-                sha = "worktree"
-                n_next += 1
-                notes.append(f"NEXT-VERSION self-callee {where}: {uses} resolved from the working tree (tag not cut yet)")
-            else:
-                sha = resolve_ref(gh, repo, ref)
-            key = (repo, sha, fpath)
-            cf = cache_dir / ("__".join([repo.replace("/", "__"), sha, fpath.replace("/", "__")]))
-            if sha == "worktree":
-                pass
-            elif cf.is_file():
-                text = cf.read_text()
-                try:
-                    parse_workflow_text(cf.name, text)
-                except Fatal:
-                    text = None  # a torn or corrupt cache file is ignored and refetched
+            it["nv"] = next_version_text(root, sc, repo, it["fpath"], ref)
+        except CalleeUnavailable as e:
+            it["err"] = e
+        if it["err"] is None and it["nv"] is None and is_sha and own_sc and repo.lower() == sc["repo"].lower():
+            it["clone"] = local_commit_text(root, ref, it["fpath"])  # an own commit that only the clone has
+        if not offline and it["err"] is None and it["clone"] is None:
+            g = groups.setdefault(repo.lower(), {"repo": repo, "refs": set(), "shas": set()})
+            g["shas" if is_sha else "refs"].add(ref)
+        if not offline and cmt:
+            groups.setdefault(repo.lower(), {"repo": repo, "refs": set(), "shas": set()})["refs"].add(cmt)
+        items.append(it)
+    prior = (memo or {}).get("prior") or {}  # lint's one ls-remote of the org repo: asked there, not again here
+    rd = {key: read_callees(g["repo"], sorted(g["refs"]), sorted(g["shas"]), **({"prior": prior[key]} if key in prior else {}))
+          for key, g in groups.items()}
+
+    def gh_resolve(repo, ref):
+        """resolve_ref, asked once per repo and ref; a repo gh cannot reach is not asked again in this run."""
+        k = (repo.lower(), ref)
+        if k not in resolved:
+            if repo.lower() in down:
+                raise down[repo.lower()]
+            try:
+                resolved[k] = resolve_ref(gh, repo, ref)
+            except CalleeUnavailable as e:
+                resolved[k] = e
+                if e.kind == "cannot":
+                    down[repo.lower()] = e
+        if isinstance(resolved[k], CalleeUnavailable):
+            raise resolved[k]
+        return resolved[k]
+
+    def gh_read(it):
+        """The callee through `gh`: a repo git was refused on (private), or no reader answer. Returns (text, sha, kind)."""
+        repo, ref, fpath = it["repo"], it["ref"], it["fpath"]
+        text = self_callee_text(root, sc, gh, repo, fpath, ref, lambda _gh, r, x: gh_resolve(r, x))
+        if text is not None:
+            return text, "worktree", "worktree"
+        sha = gh_resolve(repo, ref)
+        cf = cache_dir / ("__".join([repo.replace("/", "__"), sha, fpath.replace("/", "__")]))
+        text = None
+        if cf.is_file():
+            text = cf.read_text()
+            try:
+                parse_workflow_text(cf.name, text)
+            except Fatal:
+                text = None  # a torn or corrupt cache file is ignored and refetched
+        if text is None:
+            text = fetch_callee_text(gh, repo, fpath, sha)
+            write_public_cache(cf, text)
+        return text, sha, "gh"
+
+    def read_one(it):
+        """(text, sha, kind) of the callee a call names; kind is clone | worktree | git | gh. Raises CalleeUnavailable:
+        kind bad_ref (a finding), cannot (CANNOT-VERIFY), offline (not verified, by hand)."""
+        repo, ref, fpath = it["repo"], it["ref"], it["fpath"]
+        if it["err"] is not None:
+            raise it["err"]
+        if it["clone"] is not None:
+            return it["clone"], ref, "clone"
+        if offline:
+            text = callee_file(repo, ref, fpath) if it["is_sha"] else None  # only a commit already in the store
             if text is None:
-                fetched = fetch_callee_text(gh, repo, fpath, sha)
-                write_public_cache(cf, fetched)
-                text = fetched
+                raise CalleeUnavailable("offline", "not verified (offline)")
+            return text, ref, "git"
+        r = rd.get(repo.lower())
+        if r is None or r["status"] == "refused":
+            return gh_read(it)
+        if r["status"] == "unreachable":
+            raise CalleeUnavailable("cannot", f"cannot read {repo} with git: {r['why']}")
+        if it["is_sha"]:
+            if ref in r["missing"]:
+                raise CalleeUnavailable("bad_ref", f"{ref} is not a commit of {repo} (the repo answered `not our ref`)")
+            sha = ref
+        else:
+            sha = r["tags"].get(ref)
+            if sha is None:
+                if it["nv"] is not None:
+                    return it["nv"], "worktree", "worktree"  # the next version's tag is not cut yet
+                raise CalleeUnavailable("bad_ref", f"{ref} does not exist in {repo}")
+        text = callee_file(repo, sha, fpath)
+        if text is None:
+            raise CalleeUnavailable("bad_ref", f"{fpath} does not exist at {ref} of {repo}")
+        return text, sha, "git"
+
+    def check_comment(it):
+        """The `# vX.Y.Z` comment of a SHA pin into the org repo must name a tag that peels to the pin."""
+        tag, where = it["cmt"], it["where"]
+        if offline:
+            warns.append(f"WARNING: tag/SHA NOT verified (offline) {where}: --offline")
+            return
+        r, tag_sha, why = rd.get(it["repo"].lower()), None, None
+        if r is not None and r["status"] == "ok":
+            tag_sha = r["tags"].get(tag)  # the same ls-remote answer as the callee read
+        elif r is not None and r["status"] == "unreachable":
+            why = r["why"]
+        else:
+            try:
+                if tag not in tag_cache:
+                    tag_cache[tag] = remote_tag_sha(tag)
+                tag_sha = tag_cache[tag]
+            except NetworkUnavailable as e:
+                why = str(e)
+        if why is not None:
+            if ci:  # Q4 (owner 2026-12-13): in CI an unreachable tag-comment check is a failure
+                findings.append(f"CANNOT-VERIFY {where}: tag/SHA NOT verified ({why}); in CI this is a failure, not a skip")
+            else:
+                warns.append(f"WARNING: tag/SHA NOT verified (offline) {where}: {why}")
+        elif tag_sha != it["ref"]:
+            findings.append(f"TAG_SHA_MISMATCH {where}: {tag} " + (f"points at {tag_sha}" if tag_sha else "does not exist")
+                            + f", but the pin is {it['ref']}")
+
+    for it in items:  # pass 2: every call, in file order
+        c, where, uses, path, ref, repo = it["c"], it["where"], it["uses"], it["path"], it["ref"], it["repo"]
+        callee_org = it["callee_org"]
+        findings.extend(it["pre"])
+        if it["cmt"]:
+            check_comment(it)
+        try:
+            text, sha, kind = read_one(it)
         except CalleeUnavailable as e:
             if e.kind == "bad_ref":
                 findings.append(f"BAD_REF {where}: {e}")
+            elif e.kind == "offline":
+                n_off += 1
+                warns.append(f"WARNING: call NOT verified (offline) {where}: {uses}")
             else:
                 findings.append(f"CANNOT-VERIFY {where}: {uses}: {e}")
+                unread.append((str(e), (rd.get(repo.lower()) or {}).get("status") == "refused"))
             continue
+        if kind == "worktree":
+            n_next += 1
+            notes.append(f"NEXT-VERSION self-callee {where}: {uses} resolved from the working tree (tag not cut yet)")
+        elif kind == "clone":
+            n_clone += 1
+        key = (repo, sha, it["fpath"])
         if key not in contracts:
             contracts[key] = contract_of(text, str(path))
         k = contracts[key]
@@ -1741,10 +2492,14 @@ def cmd_calls(root, args):
             if d.get("required") and "default" not in d and low not in passed:
                 findings.append(f"MISSING_INPUT {where}: required input '{n}' is not passed to {uses.split('@')[0]}")
         if app_keys:
-            def load(rel, _repo=repo, _sha=sha):
-                if _sha == "worktree":
+            def load(rel, _repo=repo, _sha=sha, _kind=kind):
+                if _kind == "clone":
+                    return local_commit_text(root, _sha, rel)
+                if _kind == "worktree":
                     p = (root / rel).resolve()
                     return p.read_text() if root.resolve() in p.parents and p.is_file() else None
+                if _kind == "git":
+                    return callee_file(_repo, _sha, rel)
                 try:
                     return fetch_callee_text(gh, _repo, rel, _sha)
                 except CalleeUnavailable:
@@ -1771,16 +2526,40 @@ def cmd_calls(root, args):
         for n in required:
             if n.upper() not in given:
                 findings.append(f"MISSING_SECRET {where}: required secret '{n}' is not passed to {uses.split('@')[0]} (and not inherited within one org)")
+    if unread:  # the rule per context (plan 5.2)
+        if ci:
+            tail.append(f"calls: {len(unread)} of {n_remote} remote call(s) could not be verified in CI ({unread[0][0]}). "
+                        f"This is a failure, not a skip.")
+            if any(refused for _, refused in unread):
+                tail.append(CI_TOKEN_FIX)
+        else:
+            tail.append(f"calls: {len(unread)} of {n_remote} remote call(s) could not be verified: {unread[0][0]}.")
+            tail.extend(LAPTOP_FIX_LINES)
+    if n_off:
+        tail.append(f"calls: {n_off} of {n_remote} remote call(s) NOT verified (offline)")
     summary = (f"examined {len(calls)} calls ({n_remote} remote checked, {n_local} local left to actionlint), "
-               f"{len(contracts)} callee contracts" + (f", {n_next} resolved from the working tree" if n_next else ""))
+               f"{len(contracts)} callee contracts" + (f", {n_next} resolved from the working tree" if n_next else "")
+               + (f", {n_clone} read from the local clone" if n_clone else ""))
+    if n_deferred:
+        v_findings, v_notes = self_pin_check(root, scope, n_deferred, shape_pins, memo)
+        findings += v_findings
+        notes += v_notes
+    elif shape_pins and not in_lint:
+        notes.append(self_pin_check_shape_note(scope[0], shape_pins))
     raw_lines = sum(len(job_uses_lines(w["text"])) for w in wfs)
     if raw_lines != len(calls):
         findings.append(f"CANNOT-VERIFY self-check: {raw_lines} uses: lines of reusable workflows in the raw text but "
                         f"{len(calls)} calls parsed (duplicate job ids, or a flow-style job); the check cannot be trusted")
-    rc = finish(findings, warns, summary, notes=notes, examined=(len(wfs) and (len(calls) or not raw_lines)), what="calls")
-    if any(f.startswith("CANNOT-VERIFY") for f in findings):
-        return 2
-    return rc
+    return {"findings": findings, "warns": warns, "notes": notes, "tail": tail, "summary": summary,
+            "examined": len(wfs) and (len(calls) or not raw_lines)}
+
+
+def cmd_calls(root, args):
+    cfg_path = Path(args.config) if args.config else root / CONFIG_NAME
+    cfg_loaded = load_config(cfg_path) if cfg_path.is_file() else {}
+    st = calls_stage(root, args, cfg_loaded)
+    rc = finish(st["findings"], st["warns"], st["summary"], notes=st["notes"], examined=st["examined"], what="calls", tail=st["tail"])
+    return 2 if any(f.startswith("CANNOT-VERIFY") for f in st["findings"]) else rc
 
 
 # ---------------------------------------------------------------- triggers (ci-trigger-policy D8)
@@ -2280,19 +3059,271 @@ def cmd_caches(root, cfg, args):
 
 # ---------------------------------------------------------------- output / CLI
 
-def finish(findings, warns, summary, notes=(), examined=1, what="uses: lines"):
+def emit(findings, warns, summary, notes=(), tail=()):
+    """One block of output: the findings, the warnings, `tail` (lines that follow them), the notes, the examined line."""
     for line in findings:
         print(line)
     for line in warns:
         print(line)
+    for line in tail:
+        print(line)
     for line in notes:
         print("note: " + line)
     print(summary)
+
+
+def verdict_line(findings, warns, examined, what):
     if not examined:
         print(f"FAIL: examined 0 {what}; a guard that looked at nothing proves nothing")
         return 2
     print(f"{'FAIL' if findings else 'ok'}: {len(findings)} finding(s), {len(warns)} warning(s)")
     return 1 if findings else 0
+
+
+def finish(findings, warns, summary, notes=(), examined=1, what="uses: lines", tail=()):
+    emit(findings, warns, summary, notes, tail)
+    return verdict_line(findings, warns, examined, what)
+
+
+# ---------------------------------------------------------------- secret-reads (rules 7-8)
+# Reads no step text of its own: every read, deploy and unclassified call is a command_calls.Call (X9, S10).
+
+SECRET_READS_CODES = {"BLIND_READ", "DEPLOY_READ", "UNRESOLVED"}
+SECRET_READS_ERR = ("secret_reads must be an object with keys 'enforce' (boolean), 'blind_identities' "
+                    "(list of strings) and 'waivers' (list)")
+IDENTITY_KEY_RE = re.compile(r"service_account|_sa$")
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+")
+WF_USES_RE = re.compile(r"([^/\s@]+/[^/\s@]+)/(\.github/workflows/[^@\s]+\.ya?ml)")
+CALLEE_DEPTH = 3
+
+
+def validate_secret_reads_config(cfg):
+    r = cfg.get("secret_reads", {})
+    ok = (isinstance(r, dict) and not set(r) - {"enforce", "blind_identities", "waivers"}
+          and isinstance(r.get("enforce", False), bool) and isinstance(r.get("blind_identities", []), list)
+          and all(isinstance(x, str) for x in r.get("blind_identities", [])) and isinstance(r.get("waivers", []), list))
+    return [] if ok else [SECRET_READS_ERR]
+
+
+def sr_scalar(v):
+    return cc.norm_expr(v) if isinstance(v, (str, int, float, bool)) and not isinstance(v, bool) else None
+
+
+def sr_uses_target(uses, root, slug):
+    """('local', repo-relative path) for a reusable workflow of this repo that exists in the working tree,
+    ('other', '<repo>/<path>') for another repo's, else None."""
+    base = str(uses).strip().split("@", 1)[0]
+    if base.startswith("./"):
+        rel = posixpath.normpath(base)
+        return ("local", rel) if (root / rel).is_file() else None
+    m = WF_USES_RE.fullmatch(base)
+    if not m:
+        return None
+    if slug and m.group(1).lower() == slug.lower():
+        return ("local", m.group(2)) if (root / m.group(2)).is_file() else None
+    return "other", base
+
+
+def sr_blind(identity, blind):
+    return identity is not None and any(fnmatch.fnmatchcase(identity, pat) for pat in blind)
+
+
+class SecretReads:
+    """One run: counts, findings and the three --identities groups for a repo."""
+
+    def __init__(self, root, cfg, cfgpath, wfs):
+        sr = cfg.get("secret_reads", {})
+        self.root, self.cfgpath, self.wfs = root, cfgpath, wfs
+        self.blind = list(sr.get("blind_identities", []))
+        self.slug = cc.own_slug(root, cfgpath)
+        self.n = self.a = self.s = self.u = self.i = self.p = 0
+        self.unclassified = []
+        self.findings, self._seen = [], set()
+        self.logins, self.imps, self.hands = {}, {}, []
+        self.with_values = set()
+        self._calls = {}
+
+    def calls_of(self, rel):
+        if rel not in self._calls:
+            by_job = {}
+            for c in cc.calls(self.root, self.root / rel, config=self.cfgpath):
+                by_job.setdefault(c.job, []).append(c)
+            self._calls[rel] = by_job
+        return self._calls[rel]
+
+    def add(self, code, where, msg, tag=""):
+        key = (code, where, tag or msg)
+        if key not in self._seen:
+            self._seen.add(key)
+            self.findings.append((code, where, msg))
+
+    @staticmethod
+    def at(c):
+        return f"{c.file}:{c.line}"
+
+    def own_job(self, where, cs):
+        """Every code, for the Calls of one job of a workflow of this repo."""
+        scope = [c for c in cs if cc.in_scope(c)]
+        reads = [c for c in scope if cc.is_secret_read(c)]
+        deploys = [c for c in scope if cc.is_deploy(c)]
+        unc = [c for c in scope if not c.classified]
+        self.unclassified += unc
+        self.i += sum(1 for c in reads if c.identity is None)
+        first = self.identity_codes(where, reads, unc, lambda c: c.identity, "")
+        if deploys and reads:
+            self.add("DEPLOY_READ", where, f"runs a deploy command at {self.at(deploys[0])} and reads a secret value at {self.at(reads[0])}")
+        # one UNRESOLVED per unclassified call, under the first clause that applies: (i), then (ii), then (iii)
+        rest = [c for c in unc if c not in first]
+        if rest and deploys:
+            self.add("UNRESOLVED", where, f"unclassified call in a job that deploys at {self.at(rest[0])}", "ii")
+        elif rest and reads:
+            self.add("UNRESOLVED", where, f"unclassified call in a job that reads a secret at {self.at(rest[0])}", "iii")
+
+    def identity_codes(self, where, reads, unc, ident, suffix):
+        """BLIND_READ, UNRESOLVED (a) and (b)(i): the codes that depend on who is logged in.
+        Returns the unclassified Calls that (i) took."""
+        flagged = []
+        if not self.blind:
+            return flagged
+        for c in reads:
+            who = ident(c)
+            if who is None:
+                self.add("UNRESOLVED", where, f"identity unknown at a secret read at {self.at(c)}{suffix}", "a" + suffix)
+            elif sr_blind(who, self.blind):
+                self.add("BLIND_READ", where, f"logged in as {who}, declared secret-blind, reaches a secret read at {self.at(c)}{suffix}", "r" + suffix)
+        for c in unc:
+            who = ident(c)
+            if who is None or sr_blind(who, self.blind):
+                flagged.append(c)
+                self.add("UNRESOLVED", where, f"unclassified call under a blind or unknown identity at {self.at(c)}{suffix}", "i" + suffix)
+        return flagged
+
+    def callee_binding(self, rel, w, outer):
+        doc = cc.parse_workflow_text(posixpath.basename(rel), (self.root / rel).read_text(), self.root / rel)["doc"]
+        on = doc.get("on", doc.get(True))
+        wc = on.get("workflow_call") if isinstance(on, dict) else None
+        inputs = wc.get("inputs") if isinstance(wc, dict) and isinstance(wc.get("inputs"), dict) else {}
+        b = {}
+        for k, spec in inputs.items():
+            if k in w:
+                b[k] = cc.bind_text(w[k], outer) or None
+            elif isinstance(spec, dict) and spec.get("default") is not None:
+                b[k] = cc.norm_expr(spec["default"]) or None
+            else:
+                b[k] = None
+        for k, v in w.items():
+            if k not in b:
+                b[k] = cc.bind_text(v, outer) or None
+        return b
+
+    def travel(self, where, rel, binding, depth, chain):
+        """The identity-dependent codes of a same-repo reusable workflow, bound to the caller's `with` values."""
+        wf = posixpath.basename(rel)
+        w = cc.parse_workflow_text(wf, (self.root / rel).read_text(), self.root / rel)
+        for jid, job in w["jobs"].items():
+            if not isinstance(job, dict):
+                continue
+            if "uses" in job:
+                tgt = sr_uses_target(job["uses"], self.root, self.slug)
+                if tgt and tgt[0] == "local" and depth < CALLEE_DEPTH and tgt[1] not in chain:
+                    wv = {k: v for k, v in (job.get("with") or {}).items()} if isinstance(job.get("with"), dict) else {}
+                    self.travel(where, tgt[1], self.callee_binding(tgt[1], wv, binding), depth + 1, chain + (tgt[1],))
+                continue
+            scope = [c for c in self.calls_of(rel).get(str(jid), []) if cc.in_scope(c) and c.identity and "inputs." in c.identity]
+            reads = [c for c in scope if cc.is_secret_read(c)]
+            unc = [c for c in scope if not c.classified]
+            bound = {id(c): cc.bind_text(c.identity, binding) for c in scope}
+            self.i += sum(1 for c in reads if bound[id(c)] is None)
+            self.identity_codes(where, reads, unc, lambda c: bound[id(c)], f" (in {wf}:{jid})")
+
+    def run(self):
+        for w in self.wfs:
+            self.n += len(w["jobs"])
+            rel = Path(w["path"]).resolve().relative_to(self.root).as_posix() if w["path"] else None
+            r = cc.reach(self.root, w["path"], config=self.cfgpath)
+            self.a += sum(1 for k, _ in r.followed if k == "action")
+            self.s += sum(1 for k, _ in r.followed if k == "script")
+            self.u += len(r.not_followed)
+            for lg in r.logins:
+                if lg.identity:
+                    self.logins.setdefault(lg.identity, set()).add((lg.workflow, lg.job))
+            for wf, job, _step, ident in r.impersonated:
+                if ident:
+                    self.imps.setdefault(ident, set()).add((wf, job))
+            for jid, job in w["jobs"].items():
+                if not isinstance(job, dict):
+                    continue
+                where = f"{w['name']}:{jid}"
+                if "uses" not in job:
+                    self.own_job(where, self.calls_of(rel).get(str(jid), []))
+                    continue
+                wv = job.get("with") if isinstance(job.get("with"), dict) else {}
+                vals = {k: sr_scalar(v) for k, v in wv.items() if sr_scalar(v)}
+                self.with_values.update(vals.values())
+                tgt = sr_uses_target(job["uses"], self.root, self.slug)
+                if tgt and tgt[0] == "local":
+                    self.travel(where, tgt[1], self.callee_binding(tgt[1], wv, None), 1, (rel, tgt[1]))
+                elif tgt:
+                    if any(sr_blind(v, self.blind) for v in vals.values()):
+                        self.p += 1
+                    self.hands += [(where, k, v, tgt[1]) for k, v in vals.items()]
+        for pat in self.blind:
+            seen = set(self.logins) | set(self.imps) | self.with_values
+            if not any(fnmatch.fnmatchcase(v, pat) for v in seen):
+                self.add("BLIND_STALE", pat, "matches no login, impersonation or with: value")
+
+    def identities(self):
+        out = ["logins:"] + sorted((f"{len(j)} {i}" for i, j in self.logins.items()), key=lambda t: t.split(" ", 1)[1])
+        out += ["impersonated:"] + sorted((f"{len(j)} {i}" for i, j in self.imps.items()), key=lambda t: t.split(" ", 1)[1])
+        grp = {}
+        for _where, k, v, tgt in self.hands:
+            if IDENTITY_KEY_RE.search(k) or EMAIL_RE.fullmatch(v) or v in self.logins:
+                grp.setdefault(f"{k}={v} -> {tgt}", set()).add(_where)
+        return out + ["passed to other repos:"] + sorted((f"{len(j)} {t}" for t, j in grp.items()), key=lambda t: t.split(" ", 1)[1])
+
+
+def secret_reads_findings(sr, cfg):
+    """(findings after waivers, WAIVER_INVALID lines included). Each finding is (code, key, message)."""
+    out, waived = list(sr.findings), set()
+    for i, wv in enumerate(cfg.get("secret_reads", {}).get("waivers", [])):
+        bad = check_runners_waiver(i, wv, SECRET_READS_CODES, "secret_reads")
+        if bad:
+            out.append(("WAIVER_INVALID", bad[0], bad[1]))
+        else:
+            waived.add((wv["job"], wv["code"]))
+    return [x for x in out if (x[1], x[0]) not in waived]
+
+
+def cmd_secret_reads(root, cfg, args):
+    errors = validate_secret_reads_config(cfg)
+    if errors:
+        raise Fatal("; ".join(errors))
+    if args.identities and args.unclassified:
+        raise Fatal("argument --unclassified: not allowed with argument --identities")
+    wfs = load_workflows(root)
+    cfgpath = Path(args.config) if args.config else root / CONFIG_NAME
+    sr = SecretReads(root, cfg, cfgpath, wfs)
+    sr.run()
+    found = secret_reads_findings(sr, cfg)
+    if not sr.n:
+        return finish([], [], f"secret-reads: examined 0 jobs in {len(wfs)} workflows", examined=0, what="jobs")
+    summary = (f"secret-reads: examined {sr.n} jobs in {len(wfs)} workflows ({sr.a} local actions, {sr.s} scripts followed, "
+               f"{sr.u} references not followed, {sr.i} reads with unknown identity, {len(sr.unclassified)} unclassified calls "
+               f"in scope, {sr.p} blind identities passed to other-repo callees not followed), {len(found)} findings"
+               + ("" if sr.blind else "; blind list empty"))
+    if args.identities or args.unclassified:
+        print(summary)
+        if args.identities:
+            print("\n".join(sr.identities()))
+        else:
+            for c in sorted(sr.unclassified, key=lambda c: (c.workflow, c.job, c.file, c.line)):
+                print(f"{c.workflow}:{c.job} {c.file}:{c.line}")
+        return 0
+    lines = [f"{code} {where}: {msg}" for code, where, msg in found]
+    if cfg.get("secret_reads", {}).get("enforce", False):
+        return finish(lines, [], summary, examined=sr.n, what="jobs")
+    notes = ["secret-reads is not enforced for this repo (set \"secret_reads\": {\"enforce\": true} to fail on findings)"]
+    return finish([], ["WARN " + ln for ln in lines], summary, notes, examined=sr.n, what="jobs")
 
 
 def default_root():
@@ -2302,8 +3333,10 @@ def default_root():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="workflow-preflight", description=__doc__.split("\n")[0])
-    ap.add_argument("subcommand", choices=["lint", "parity", "refs", "calls", "dispatch-check", "triggers", "runners", "caches"])
+    ap.add_argument("subcommand", choices=["lint", "parity", "refs", "calls", "dispatch-check", "triggers", "runners", "caches", "secret-reads"])
     ap.add_argument("workflow", nargs="?", help="dispatch-check: the workflow file name")
+    ap.add_argument("--identities", action="store_true", help="secret-reads: list the logins, impersonations and hand-offs")
+    ap.add_argument("--unclassified", action="store_true", help="secret-reads: list the unclassified calls in scope")
     ap.add_argument("--root")
     ap.add_argument("--config")
     ap.add_argument("--actionlint")
@@ -2315,7 +3348,8 @@ def main(argv=None):
     ap.add_argument("--static", action="store_true", help="refs/dispatch-check: no network, syntax and dynamic refs only")
     ap.add_argument("--names-file", help="refs/dispatch-check: JSON names fixture instead of gh (tests)")
     ap.add_argument("--gh", help="refs/dispatch-check: path of the gh binary (default $WORKFLOW_PREFLIGHT_GH or PATH)")
-    ap.add_argument("--offline", action="store_true", help="lint: skip the tag/SHA network check (prints a warning)")
+    ap.add_argument("--offline", action="store_true", help="lint/calls, by hand only (refused in CI): no network operation; a call whose commit "
+                    "is in the local store is still checked, every other remote call prints a warning")
     # Intermixed: before Python 3.13, plain parse_known_args fills the optional `workflow`
     # positional with nothing when a flag sits between it and `subcommand`
     # (`dispatch-check -R O/R x.yml`), leaving x.yml as an "unexpected argument".
@@ -2324,6 +3358,9 @@ def main(argv=None):
         print(f"unexpected arguments: {extra}", file=sys.stderr)
         return 2
     root = Path(args.root).resolve() if args.root else default_root()
+    if args.offline and args.subcommand in ("lint", "calls") and in_ci():
+        print("error: --offline is not allowed in CI", file=sys.stderr)  # a run in CI that skips the network proves nothing
+        return 2
     try:
         if args.subcommand == "refs":
             return cmd_refs(root, args)
@@ -2333,7 +3370,8 @@ def main(argv=None):
             return cmd_calls(root, args)
         cfg = load_config(Path(args.config) if args.config else root / CONFIG_NAME)
         return {"lint": cmd_lint, "parity": cmd_parity, "triggers": cmd_triggers,
-                "runners": cmd_runners, "caches": cmd_caches}[args.subcommand](root, cfg, args)
+                "runners": cmd_runners, "caches": cmd_caches,
+                "secret-reads": cmd_secret_reads}[args.subcommand](root, cfg, args)
     except Fatal as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

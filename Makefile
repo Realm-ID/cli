@@ -118,5 +118,7 @@ self-test:
 	./scripts/pin-freshness.sh selftest
 	./scripts/pin-freshness_test.sh
 	python3 scripts/test_workflow_preflight.py
+	python3 scripts/test_command_calls.py
+	python3 scripts/test_hookaudit.py
 	python3 scripts/test_todo_hygiene.py
 	python3 scripts/test_release_workflow.py

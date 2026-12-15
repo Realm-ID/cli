@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# VENDORED from claude-config skills/workflow-preflight @ 8af8f6ca2bf1 — edit canonical, not this copy
+# VENDORED from claude-config skills/workflow-preflight @ baace2fa8238 — edit canonical, not this copy
 """command_calls: the shared command classifier of workflow-preflight (cross-plan interface X1-X10).
 
 Canonical copy lives in claude-config `skills/workflow-preflight/scripts/`; vendored beside
@@ -62,7 +62,8 @@ def parse_workflow_text(name, text, path=None):
 
 
 def repo_slug(root):
-    p = subprocess.run(["git", "-C", str(root), "config", "--get", "remote.origin.url"], capture_output=True, text=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # a hook's GIT_DIR names another repo
+    p = subprocess.run(["git", "-C", str(root), "config", "--get", "remote.origin.url"], capture_output=True, text=True, env=env)
     m = SLUG_RE.search(p.stdout.strip()) if p.returncode == 0 else None
     return ("%s/%s" % m.groups()) if m else None
 
