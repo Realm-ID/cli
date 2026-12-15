@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-53 entries. Newest first.
+54 entries. Newest first.
 
+- [2026-12-15 — Script tests: pin-freshness selftest needs its own git identity (RCA)](#2026-12-15--script-tests-pin-freshness-selftest-needs-its-own-git-identity-rca)
 - [2026-12-15 — Public repo: suites run in GitHub CI, the pre-push hook keeps the lint checks, a release tag needs a green run](#2026-12-15--public-repo-suites-run-in-github-ci-the-pre-push-hook-keeps-the-lint-checks-a-release-tag-needs-a-green-run)
 - [2026-12-15 — Re-vendor workflow-preflight: calls check on by default, vendored tests wired into self-test](#2026-12-15--re-vendor-workflow-preflight-calls-check-on-by-default-vendored-tests-wired-into-self-test)
 - [2026-12-12 — CI runners pinned to ubuntu-24.04 (owner ruling)](#2026-12-12--ci-runners-pinned-to-ubuntu-2404-owner-ruling)
@@ -62,6 +63,14 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-15 — Script tests: pin-freshness selftest needs its own git identity (RCA)
+
+- **Symptom.** First CI run of the script tests (run 49520484595): `make script-tests` stopped with "Committer identity unknown", exit 128, and `all green` went red.
+- **Root cause.** The `selftest` in `scripts/pin-freshness.sh` gave its throwaway repo an author for `git commit` but not for `git tag -a`, which also needs one. A laptop has a global git identity that filled the gap; a CI runner has none.
+- **Why it was not caught.** The script tests had only ever run on laptops. And `scripts/pin-freshness_test.sh` discarded the selftest's exit status and looked only for `not ok` lines, so a selftest that crashed halfway counted as a pass.
+- **Fix.** The tag command names its own identity.
+- **Prevention.** `pin-freshness_test.sh` now runs the selftest with no git identity and fails on any non-zero exit. It was red before the fix. The other quick script tests pass with no identity too.
 
 ## 2026-12-15 — Public repo: suites run in GitHub CI, the pre-push hook keeps the lint checks, a release tag needs a green run
 
