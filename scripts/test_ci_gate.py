@@ -623,7 +623,11 @@ class Scanners(unittest.TestCase):
     def test_gate_tests_and_script_tests_recipes(self):
         text = makefile_text()
         _, gate = target_recipe(text, "gate-tests")
-        for f in ("test_ci_gate.py", "test_pre_push_hook.py", "test_tag_gate.py", "test_require_green.py"):
+        files = ["test_ci_gate.py", "test_pre_push_hook.py"]
+        # The tag gate is one commit that can be reverted alone, so its tests are required exactly when it is wired.
+        if "tag-gate" in make_list("LOCAL_CHECKS"):
+            files += ["test_tag_gate.py", "test_require_green.py"]
+        for f in files:
             self.assertIn(f"python3 scripts/{f}", gate, f"gate-tests does not run {f}")
         _, scr = target_recipe(text, "script-tests")
         self.assertEqual(len([l for l in scr.splitlines() if l.strip()]), 9, "script-tests runs 9 commands")
