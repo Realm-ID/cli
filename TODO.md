@@ -64,8 +64,8 @@ warning against concurrent `auth login`); these are the code fixes.
 
 ## Broken today
 
-> ⚠️ **THIS SECTION HOLDS ONE OPEN ITEM — read to the bottom.** It is below the
-> FIXED-notes, not above them: the vendored-spec version check. The mis-derived
+> ⚠️ **THIS SECTION HOLDS OPEN ITEMS — read to the bottom.** They are below the
+> FIXED-notes, not above them. The mis-derived
 > `create` commands and the missing `CHANGELOG.md` were CLOSED 2026-08-28 and
 > are recorded at the bottom as struck records.
 >
@@ -81,6 +81,7 @@ warning against concurrent `auth login`); these are the code fixes.
 > believed.
 
 - [ ] `cmd/realm-id/spec.go` — Expose `realm-id messaging` (ADR-115). Owner ruling 2026-10-17: build it; the secret is read from stdin or an interactive prompt, never a flag; ships in the next cli release. Hidden via skipBFFOnly until then
+- [ ] `README.md:30` — the From-source install line says `go install github.com/Realm-ID/cli/cmd/realm-id@latest`, but `go.mod` names the module `realmid.dev/cli`, and `realmid.dev/cli?go-get=1` serves no Go import tag. Go normally refuses such a mismatch, so the command probably fails. INFERRED from reading `go.mod` and the README, NOT run. Run it from a clean directory; if it fails, change the README to a working install route (or rename the module, which is an owner call).
 
 ## Tracked privately
 

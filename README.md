@@ -237,6 +237,46 @@ absent pending machine-2FA (ADR-062 §5).
 
 Exit codes (for agents): see "Split signing" below.
 
+## Contributing: checks and releases
+
+Turn the hook on once per clone with `make install-hooks`.
+
+**What runs where.** The test suites run in GitHub CI, not on your machine.
+The pre-push hook runs `make prepush`, which is only the fast checks: the lint
+checks (gofmt, vet, changelog order, workflow lint, TODO hygiene), a secret
+scan, and the tag gate. It runs no test suite. CI is `.github/workflows/ci.yml`;
+it runs the build and every test suite, and ends in a job called `all green`,
+which fails unless every other job passed. Every commit pushed to `main` gets
+its own CI run, and CI takes about 3 to 4 minutes.
+
+**Run the checks by hand:** `make prepush PUSH_TAG_COUNT=0`.
+
+**When a push is refused.** The checks read the files on disk, so a push of a
+branch is refused if you have uncommitted changes, or if the branch you are
+pushing is not the one checked out. A branch and a tag are never pushed
+together.
+
+**How to release.**
+
+1. Push `main`.
+2. Wait for `all green` on that commit.
+3. Push the annotated tag on its own: `git tag -a vX.Y.Z -m "vX.Y.Z"`, then
+   `git push origin vX.Y.Z`.
+
+The tag gate refuses the tag unless that exact commit has a green `ci.yml` run
+and `make release-check` passes. If a tag is refused, read the reason it prints,
+fix it, and delete the local tag with `git tag -d <tag>` before trying again. A
+red run is cleared only by re-running that run, or by a new commit.
+
+**The pin commit.** After a release, the release workflow pushes a commit that
+pins the new version. GitHub starts no CI run for a push made by a workflow, so
+that commit has no run and a tag on it is refused. Start one by hand, wait for
+it to go green, then tag:
+
+```bash
+gh workflow run ci.yml -R Realm-ID/cli --ref main
+```
+
 ## Split signing and the BFF-only CLI
 
 Specified in `plans/2026-10-27-split-signing-v3.md` § 3.9 and § 7.2 (rulings R6, R7, R24, R40, R41,
