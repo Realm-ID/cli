@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# VENDORED from claude-config skills/workflow-preflight @ 06e74142447f — edit canonical, not this copy
+# VENDORED from claude-config skills/workflow-preflight @ 2b173a21f0b5 — edit canonical, not this copy
 """Tests for command_calls.py, the shared command classifier of workflow-preflight (cross-plan X1-X10).
 
 Run: python3 test_command_calls.py   (from the folder that holds command_calls.py)
@@ -7,6 +7,7 @@ Fixtures use neutral names only: this file is vendored into a public repo.
 """
 import inspect
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -309,6 +310,13 @@ class Repo(unittest.TestCase):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         self.root = Path(td.name)
+        # A pre-push hook in a linked worktree exports GIT_DIR; `git -C <root> init` / `remote add` would then
+        # write to that gitdir (core.bare=true and an origin on the main repo). Strip GIT_* for the test.
+        p = mock.patch.dict(os.environ)
+        p.start()
+        self.addCleanup(p.stop)
+        for k in [k for k in os.environ if k.startswith("GIT_")]:
+            del os.environ[k]
 
     def put(self, rel, text):
         p = self.root / rel

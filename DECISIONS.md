@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-51 entries. Newest first.
+52 entries. Newest first.
 
+- [2026-12-15 — Re-vendor workflow-preflight: calls check on by default, vendored tests wired into self-test](#2026-12-15--re-vendor-workflow-preflight-calls-check-on-by-default-vendored-tests-wired-into-self-test)
 - [2026-12-12 — CI runners pinned to ubuntu-24.04 (owner ruling)](#2026-12-12--ci-runners-pinned-to-ubuntu-2404-owner-ruling)
 - [2026-12-11 — Pin freshness WARN; step-up stops on mfa_registration_required (RCA)](#2026-12-11--pin-freshness-warn-step-up-stops-on-mfa_registration_required-rca)
 - [2026-12-11 — Release is a DRAFT until its pin is on main (RCA)](#2026-12-11--release-is-a-draft-until-its-pin-is-on-main-rca)
@@ -60,6 +61,13 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-15 — Re-vendor workflow-preflight: calls check on by default, vendored tests wired into self-test
+
+Why: the fleet re-vendor of workflow-preflight (pilot repo). The checker's `calls` stage now runs inside `lint` by default, and canonical fix 6ffd3a4b stops its self-tests turning the main repo bare when run from a worktree's pre-push hook.
+What: re-vendored with the skill's vendor.sh (no hand edit). `make workflow-lint` already runs `lint`, so `calls` now runs on every `make check` and in the workflow-hygiene CI job with no gate edit. `make self-test` ran only test_workflow_preflight.py, so test_command_calls.py and test_hookaudit.py (vendored, never run before) were added to it. `scripts/__pycache__/` is already gitignored (`__pycache__/`) and no .pyc is tracked.
+Evidence: make check rc=0 (528 + 199 + 61 vendored tests OK). `examined 1 calls (0 remote checked, 1 local left to actionlint), 0 callee contracts`: the one call is release.yml `test` -> ./.github/workflows/tests.yml, a local call that carries no `with:`; cli calls no remote reusable workflow, so the count of remote calls is 0 by construction, not by a miss. No negative control was possible (no covered call has a `with:` key to misspell). CI does not run `make self-test`; the vendored tests run on the laptop gate only.
+Hand-written call-shape tests: none found that the new check replaces (scripts/test_release_workflow.py pins release job ordering, a different property; kept).
 
 ## 2026-12-12 — CI runners pinned to ubuntu-24.04 (owner ruling)
 
