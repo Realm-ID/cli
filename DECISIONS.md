@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-54 entries. Newest first.
+55 entries. Newest first.
 
+- [2026-12-15 — README from-source install never worked; partner names reworded; v0.10.2 is the first release through the tag gate (RCA)](#2026-12-15--readme-from-source-install-never-worked-partner-names-reworded-v0102-is-the-first-release-through-the-tag-gate-rca)
 - [2026-12-15 — Script tests: pin-freshness selftest needs its own git identity (RCA)](#2026-12-15--script-tests-pin-freshness-selftest-needs-its-own-git-identity-rca)
 - [2026-12-15 — Public repo: suites run in GitHub CI, the pre-push hook keeps the lint checks, a release tag needs a green run](#2026-12-15--public-repo-suites-run-in-github-ci-the-pre-push-hook-keeps-the-lint-checks-a-release-tag-needs-a-green-run)
 - [2026-12-15 — Re-vendor workflow-preflight: calls check on by default, vendored tests wired into self-test](#2026-12-15--re-vendor-workflow-preflight-calls-check-on-by-default-vendored-tests-wired-into-self-test)
@@ -63,6 +64,16 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-15 — README from-source install never worked; partner names reworded; v0.10.2 is the first release through the tag gate (RCA)
+
+- **Symptom.** `go install github.com/Realm-ID/cli/cmd/realm-id@latest`, the README's "From source" line, exits 1: "module declares its path as: realmid.dev/cli but was required as: github.com/Realm-ID/cli". Run from a clean folder on 2026-12-15.
+- **Root cause.** `go.mod` names the module `realmid.dev/cli`. Go refuses an install under any other path.
+- **Why it was not caught.** Nothing ran or checked the README's install lines; the mismatch was only suspected from reading the two files.
+- **Fix.** The README clones the repo and runs `go build`. Renaming the module would also fix it, but that is a wider change and an owner decision, so it was not made here.
+- **Prevention.** `TestReadmeFromSourceInstallWorks` fails when the README shows a `go install` path that `go.mod` does not declare. It was red before the fix.
+- **Partner names.** This repo is public, so lines that named a partner or its private files now say "a partner". The dates and facts are unchanged. Older commits still contain the names.
+- **Why release now, with no command change (owner, 2026-12-15).** It is the first real run of the new release path, and the safest one: a fault found here can be fixed and tagged again.
 
 ## 2026-12-15 — Script tests: pin-freshness selftest needs its own git identity (RCA)
 
@@ -1128,7 +1139,7 @@ machine-readable channel.
 ### What the item asked for, and why none of it was built
 
 `TODO.md` asked to *"decode the stored bearer's `exp` and print remaining
-lifetime — CLI-only, small"*, after Traide hit a `401` ~38 minutes into
+lifetime — CLI-only, small"*, after a partner hit a `401` ~38 minutes into
 provisioning their prod realm (2026-06-29). Three separate things were wrong
 with that.
 
@@ -1153,7 +1164,7 @@ nothing. Reading the config back was not enough either (the `v0.74.0`
 `single_tenant_membership` defect stored a value that was never applied), so the
 control asked the BFF's own `/token` for the resulting `expires_at`: **1 second**.
 
-The most likely explanation for Traide's 38 minutes is that the self-heal was
+The most likely explanation for the partner's 38 minutes is that the self-heal was
 **dead on arrival** — it matched an error code the issuer never sends on that
 path — and was fixed on **2026-07-01**, two days after their report
 (`api/DECISIONS.md:857`). Stated as the likely explanation, not a finding: the

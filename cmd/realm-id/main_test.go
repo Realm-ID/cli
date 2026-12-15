@@ -612,7 +612,7 @@ func captureStd(t *testing.T, fn func() int) (string, string, int) {
 // TestWhoami_DeadSessionNamesTheRemedy — a CLI whose session has gone must say
 // what to DO about it.
 //
-// Traide hit this provisioning their prod realm (2026-06-29): a long sequence
+// A partner hit this provisioning their prod realm (2026-06-29): a long sequence
 // 401'd partway through and read as "the CLI broke". The body already carries
 // `session_expired`, so the CAUSE was on screen; the remedy was not, and a
 // human reading a JSON error envelope mid-script does not infer `auth login`.

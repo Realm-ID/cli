@@ -3,6 +3,16 @@
 Release notes for consumers of the binary. **WHAT shipped** lives here, the
 **WHY** lives in `DECISIONS.md`, and open work lives in `TODO.md`.
 
+## v0.10.2 — README's from-source install works; no command changes (2026-12-15)
+
+### Fixed
+
+- **The README's "From source" steps now work.** They said `go install github.com/Realm-ID/cli/cmd/realm-id@latest`, which Go refuses because the module is named `realmid.dev/cli`. They now clone the repo and run `go build`. The install script and the release binaries were not affected.
+
+### Changed
+
+- **No command, flag or output changed.** This is the first release whose tag is accepted only when GitHub CI is green on the tagged commit.
+
 ## v0.10.1 — step-up stops on `mfa_registration_required` instead of asking for a code (2026-12-11)
 
 ### Fixed

@@ -33,10 +33,10 @@ Open work only; shipped items live in `CHANGELOG.md` / git tags.
 > Both line numbers in the old note had also drifted (`commands.go:312-317`
 > and `main.go:501-512` no longer point at either function).
 
-## Device-flow DX (Traide integration feedback, 2026-06-29)
+## Device-flow DX (partner integration feedback, 2026-06-29)
 
-Surfaced provisioning the Traide prod realm via CLI device login
-(`../tally-helper/docs/realmid-integration-process-feedback-2026-06-29.md` §1).
+Surfaced provisioning a partner's prod realm via CLI device login
+(the partner's private feedback note, §1).
 The docs side is handled (`README.md`: re-auth, `REALM_ID_API_KEY` for long runs,
 warning against concurrent `auth login`); these are the code fixes.
 - [ ] **Distinguish "this code was already consumed by another session" from
@@ -53,7 +53,7 @@ warning against concurrent `auth login`); these are the code fixes.
 > (cross-repo: issuer + `ui/web`, not CLI-only). The approval page doesn't show
 > *which* run/code it's authorizing, so running `auth login` in two terminals and
 > approving one while watching the other's poller looks like an indefinite hang
-> (`authorization_pending` forever) — Traide filed false "STILL-BROKEN" reports
+> (`authorization_pending` forever) — a partner filed false "STILL-BROKEN" reports
 > over exactly this self-inflicted race. Fix: have the page display/confirm the
 > `device_code` (or `user_code`) being approved, and/or surface "this code was
 > already consumed by another session" instead of silent pending. Touches the
@@ -80,8 +80,6 @@ warning against concurrent `auth login`); these are the code fixes.
 > delete it — a stale "nothing here" is worse than no banner, because it is
 > believed.
 
-- [ ] `cmd/realm-id/spec.go` — Expose `realm-id messaging` (ADR-115). Owner ruling 2026-10-17: build it; the secret is read from stdin or an interactive prompt, never a flag; ships in the next cli release. Hidden via skipBFFOnly until then
-- [ ] `README.md:30` — the From-source install line says `go install github.com/Realm-ID/cli/cmd/realm-id@latest`, but `go.mod` names the module `realmid.dev/cli`, and `realmid.dev/cli?go-get=1` serves no Go import tag. Go normally refuses such a mismatch, so the command probably fails. INFERRED from reading `go.mod` and the README, NOT run. Run it from a clean directory; if it fails, change the README to a working install route (or rename the module, which is an owner call).
 - [ ] `scripts/check_secrets.py` — the secret scan does not read annotated tag messages, so a secret written in one would be published unscanned. The fix belongs in the shared scanner; change it there, then re-vendor this copy. Do not edit the vendored scanner here.
 
 ## Tracked privately

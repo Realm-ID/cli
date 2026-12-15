@@ -89,7 +89,7 @@
 > live stack with `access_ttl_seconds` compressed to 1s (positive control: the
 > BFF's `/token` reported a 1-second `expires_at`, because a stored-but-unapplied
 > knob would have made the test vacuous), a passthrough call 5s after login
-> returned `200` — the BFF self-heals an expired access JWT. Traide's ~38 minutes
+> returned `200` — the BFF self-heals an expired access JWT. The partner's ~38 minutes
 > was most likely the self-heal being dead on arrival, fixed 2026-07-01, two days
 > after their report. Likely explanation, not a finding: 15m ≠ 38m.
 > Four mutations; **two initially survived and the gap was in the TESTS** — every
@@ -106,6 +106,11 @@
 > was the pessimistic one. The 201-vs-200 bug lived in that same seam and was
 > found in production. When this CLI's behaviour depends on another repo's wire
 > shape, the test that proves it must put a real server on the other end.
+
+## Two "Broken today" items closed 2026-12-15
+
+- **Expose `realm-id messaging` (ADR-115).** Already shipped in `v0.5.0` (2026-10-19); the open item was stale.
+- **README from-source install line.** Run from a clean folder: Go refuses it. Replaced with clone and build in `v0.10.2`; see `DECISIONS.md` 2026-12-15.
 
 ## ~~CI runs NO tests at all~~ — **RESOLVED 2026-09-05**
 

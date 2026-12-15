@@ -582,7 +582,7 @@ func pinTenantStepUp(cfg *Config, tenantID, totp string) int {
 // agent is parsing.
 //
 // Why this and not a countdown. The original ask (cli/TODO.md) was to print the
-// session's remaining lifetime, after Traide hit a 401 partway through a long
+// session's remaining lifetime, after a partner hit a 401 partway through a long
 // provisioning run and read it as "the CLI broke". That is not buildable —
 // cfg.SessionToken is ADR-060's OPAQUE session id plus an AEAD key, not a JWT,
 // so there is no `exp`, and POST /auth/device/token hands the CLI no expiry
@@ -590,7 +590,7 @@ func pinTenantStepUp(cfg *Config, tenantID, totp string) int {
 // stack (access_ttl_seconds compressed to 1s, positive control confirming the
 // knob applied), the BFF passthrough SELF-HEALS an expired access JWT and
 // retries, so a session now survives until its refresh or idle window ends. The
-// symptom Traide reported was most likely the self-heal being dead on arrival,
+// symptom the partner reported was most likely the self-heal being dead on arrival,
 // fixed 2026-07-01 (api/DECISIONS.md).
 //
 // What remains true is the part this fixes: when a session really has ended,

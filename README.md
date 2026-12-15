@@ -27,7 +27,8 @@ brew install realm-id/tap/realm-id
 **From source** (needs the Go toolchain):
 
 ```bash
-go install github.com/Realm-ID/cli/cmd/realm-id@latest
+git clone https://github.com/Realm-ID/cli && cd cli
+go build -o realm-id ./cmd/realm-id   # then move ./realm-id onto your PATH
 ```
 
 ## Usage
