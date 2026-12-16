@@ -141,8 +141,9 @@ class TestAccepted(GhCase):
         self.assertExit(r, 0, f"require-green: OK {SHA[:12]}: 1 of 1 runs green",
                         "  run 202 workflow_dispatch attempt 1: success")
 
-    def test_a_manual_run_on_any_branch_counts(self):
-        self.answer([run(202, event="workflow_dispatch", head_branch="some-branch")], j202=GREEN_JOBS)
+    def test_a_red_manual_run_on_another_branch_does_not_block_a_green_main(self):
+        self.answer([run(101), run(202, event="workflow_dispatch", head_branch="some-branch", conclusion="failure")],
+                    j101=GREEN_JOBS)
         self.assertExit(self.run_script(), 0, "1 of 1 runs green")
 
     def test_a_green_push_run_and_a_green_manual_run_both_count(self):
@@ -190,6 +191,11 @@ class TestNoCountedRun(GhCase):
 
     def test_only_a_tag_run(self):
         self.answer([run(101, event="push", head_branch="v1.2.3")])
+        self.assertNoRun(self.run_script())
+
+    def test_only_a_green_manual_run_on_another_branch(self):
+        """Owner ruling 2026-12-16: only runs on main count, so an unmerged commit cannot be tagged."""
+        self.answer([run(202, event="workflow_dispatch", head_branch="some-branch")], j202=GREEN_JOBS)
         self.assertNoRun(self.run_script())
 
     def test_only_a_pull_request_run(self):
@@ -348,6 +354,19 @@ class TestUnusableInput(GhCase):
         r = self.run_script()
         self.assertExit(r, 2, "require-green: CANNOT VERIFY")
         self.assertNoVerdictOk(r)
+
+    def test_an_answer_that_is_a_json_list_is_cannot_verify_not_a_traceback(self):
+        self.responses[runs_url()] = {"rc": 0, "json": []}
+        r = self.run_script()
+        self.assertExit(r, 2, "require-green: CANNOT VERIFY")
+        self.assertNotIn("Traceback", r.all)
+
+    def test_a_jobs_answer_that_is_a_json_list_is_cannot_verify(self):
+        self.answer([run(101)])
+        self.responses[jobs_url(101)] = {"rc": 0, "json": []}
+        r = self.run_script()
+        self.assertExit(r, 2, "require-green: CANNOT VERIFY")
+        self.assertNotIn("Traceback", r.all)
 
     def test_a_total_count_larger_than_the_list_gives_no_verdict(self):
         """The message is not fixed by the contract; the gh calls prove the script ran."""

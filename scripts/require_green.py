@@ -9,9 +9,10 @@ Makes exactly two kinds of read-only call through `gh`:
 
 It does not use actions/workflows/<file>/runs: that answers 404 until the file is on main.
 
-A run counts when its path is .github/workflows/<workflow>, its head_sha is --sha, and it is a
-push to main or a manual start. A tag push carries the tag name in head_branch, so a tag's own
-run never counts. A counted run is green when it completed with success AND its jobs hold exactly
+A run counts when its path is .github/workflows/<workflow>, its head_sha is --sha, and it ran on
+main: a push to main, or a manual start from main. So a commit that was never on main cannot pass
+(owner ruling 2026-12-16). A tag push carries the tag name in head_branch, so a tag's own run
+never counts. A counted run is green when it completed with success AND its jobs hold exactly
 one job named `all green` that succeeded. The commit passes when at least one run counts and every
 counted run is green. No waiting and no retry: a run still going is a refusal.
 
@@ -40,16 +41,18 @@ def gh(path):
     if r.returncode != 0:
         raise CannotVerify((r.stderr or r.stdout).strip() or f"gh exited {r.returncode}")
     try:
-        return json.loads(r.stdout)
+        answer = json.loads(r.stdout)
     except ValueError:
         raise CannotVerify("gh did not answer JSON")
+    if not isinstance(answer, dict):
+        raise CannotVerify("gh did not answer a JSON object")
+    return answer
 
 
 def counted(run, sha, workflow):
     if run.get("path") != f".github/workflows/{workflow}" or run.get("head_sha") != sha:
         return False
-    event = run.get("event")
-    return (event == "push" and run.get("head_branch") == "main") or event == "workflow_dispatch"
+    return run.get("head_branch") == "main" and run.get("event") in ("push", "workflow_dispatch")
 
 
 def why_not_green(repo, run):
