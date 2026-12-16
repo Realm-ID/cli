@@ -5,6 +5,21 @@
 
 ## Later / demand-driven
 
+- **Homebrew and other package managers** (ADR-062 §6; owner, 2026-12-16: backlog, we come back to it).
+  Proposed, not approved: a public repo `Realm-ID/homebrew-tap` holding a formula over our published
+  Mac and Linux archives, updated and test-installed by a scheduled job in that repo that reads the
+  public releases, so the CLI repo needs no token. `brew install realm-id/tap/realm-id`.
+  - Do not just uncomment the `brews:` block in `.goreleaser.yaml`: GoReleaser deprecated it (v2.10,
+    read 2026-12-16), it needs a token that can write to the tap, and it would push before our draft
+    release is published.
+  - Owner decision first: the licence. This public repo has no licence file; the drafted config says
+    Apache-2.0.
+  - Test on a real Mac: the binary is not signed or notarized by Apple.
+  - Bare `brew install realm-id` (homebrew-core) asks 225 stars, 90 forks or 90 watchers for a
+    self-submission, plus an open-source licence.
+  - Later, on demand: Scoop, winget, Docker `ghcr.io/realm-id/cli`, deb/rpm, macOS notarization.
+  - When the tap is live, add the Homebrew lines back to the README.
+
 - **Enrol a second factor from the CLI** (surfaced 2026-12-11 by the `mfa_registration_required` fix).
   Today a person with no second factor is told to enrol in the console, then retry. The BFF relays
   the issuer's ENROLL-scoped token (issuer v0.150.0) so an in-CLI TOTP enrolment is possible, but it

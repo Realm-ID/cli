@@ -18,12 +18,6 @@ Downloads a checksum-verified binary for your OS/arch from GitHub Releases.
 Pin a version or install dir: `… | sh -s -- --version v0.2.4 --bin-dir "$HOME/.local/bin"`.
 Windows: download the `.zip` from the [Releases page](https://github.com/Realm-ID/cli/releases).
 
-**Homebrew** (after the tap is published — see `TODO.md` §6):
-
-```bash
-brew install realm-id/tap/realm-id
-```
-
 **From source** (needs the Go toolchain):
 
 ```bash
