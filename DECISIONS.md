@@ -75,7 +75,7 @@ context.
 - **How.** The collision rule is unchanged: the platform route keeps `roles list`. `tenantVariants` in `spec.go` is a reviewed list, with one entry today, that attaches the dropped tenant route to the chosen command. The other collisions (for example `identity-providers list`) are not opted in: each needs its own ruling.
 - **Only the flag selects it.** A tenant saved in config does not: login can save one automatically, so reading config would silently change what `roles list` returns for existing users.
 - **Ambiguous input exits 2.** `--tenant` with `--platform` or `--id` names two lists, and an empty `--tenant` (an unset shell variable) must not fall back to the saved tenant or to the platform's roles.
-- **Not released.** The release is a separate ask.
+- **Released as `v0.11.0` (owner, 2026-12-16).** Minor, not patch: a new flag, and `--tenant` with `--platform` now exits 2 where it was ignored.
 
 ## 2026-12-16 — Embedded issuer spec v0.154.0 -> v0.159.0; the per-tenant role list gets no command yet (v0.10.3)
 
