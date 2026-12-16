@@ -3,6 +3,13 @@
 Release notes for consumers of the binary. **WHAT shipped** lives here, the
 **WHY** lives in `DECISIONS.md`, and open work lives in `TODO.md`.
 
+## v0.10.3 — issuer spec v0.159.0; no command changes (2026-12-16)
+
+### Changed
+
+- **The embedded issuer spec is re-vendored from issuer `v0.159.0` (spec `info.version` 0.72.0, was 0.71.0).** `realm-id schema` follows it. No command, flag or output changed.
+- **One new route, without a command of its own yet:** `GET /tenants/{id}/roles` lists the roles that can be given to members of one tenant, for a caller who may manage its users but not read the platform's roles. Call it with `realm-id api GET /tenants/<id>/roles`. `realm-id roles list` still reads the platform's roles.
+
 ## v0.10.2 — README's from-source install works; no command changes (2026-12-15)
 
 ### Fixed

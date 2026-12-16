@@ -229,7 +229,7 @@ info:
     TOTP typed at sign-in does not count. A `412` is never cached by
     `Idempotency-Key`. Some existing bindings will be disabled; the release
     notice lists which.
-  version: 0.71.0
+  version: 0.72.0
   contact:
     name: RealmID
     url: https://realmid.dev
@@ -915,16 +915,22 @@ components:
       type: object
       required: [grant_type, identifier, presented]
       description: |
-        OTP login (ADR-071; direct cutover from the former
-        `otp` grant). Under ADR-071 this authenticates a
-        **service account** (`users.kind=service`) via a `view_bff` OTP
-        the tenant OWNER minted for it (`POST /auth/otp/issue`
+        OTP login body. On `POST /auth/login` this is the PEOPLE's code
+        grant (ADR-123/124): the subject must be a `kind=human` user.
+        A **service account** (`users.kind=service`) is NOT served here
+        since v0.144.0: the code is verified FIRST and then the request is
+        refused `400 login_grant_removed` (`botTokenModeGate`), so the
+        code is SPENT by the refusal. A service account presents its
+        owner-minted `view_bff` OTP (`POST /auth/otp/issue`
         `purpose=login`; owner-only since ADR-091 D6.1, an admin gets
-        `403 forbidden`). Since 0.66.0 a service account has a second login
-        method, the ADR-122 device grant; this one is unchanged and not
-        deprecated. The `kind × mode` gate rejects a `kind=human`
-        subject here (humans elevate via TOTP, never an owner-minted OTP)
-        — failure collapses to `invalid_credentials` (no enumeration).
+        `403 forbidden`) to `POST /auth/token` with `grant_type=otp` plus
+        `tenant_id` (`TokenRequest`), which returns an access token and a
+        refresh token. Since 0.66.0 a service account also has the
+        ADR-122 device grant. The reverse mismatch (a human on
+        `/auth/token`) collapses to `invalid_credentials` (no enumeration).
+        A service account's session is `ClassService`, and every
+        `x-realmid-human-only` operation refuses every `ClassService`
+        session, not only key sessions (`neverviakey.go`).
         Gated by `realms.config.otp_login_enabled`; ADR-123 D10:
         a code delivered by EMAIL is gated instead by
         `realms.config.email_otp_login_enabled`, checked against the matched
@@ -936,12 +942,13 @@ components:
         identifier:
           type: string
           description: |
-            The service account's login handle (email/phone). Resolved
+            The subject's login handle (email/phone). Resolved
             against the realm's user lookup. Failure → `invalid_credentials`
-            (no enumeration).
+            (no enumeration). A service account's handle is refused
+            `400 login_grant_removed` on `/auth/login`; use `POST /auth/token`.
         presented:
           type: string
-          description: The OTP value minted for the service account.
+          description: The OTP value (the code delivered to the subject).
         tenant_id:
           type: string
           format: uuid
@@ -1783,11 +1790,10 @@ components:
           type: boolean
           default: false
           description: |
-            ADR-126 D4 F4 rule 8. `method=passkey` on an ENROL-scoped challenge
-            only (ignored otherwise): the person's opt-in to receive ONE emailed
-            copy of the recovery codes this verify issues, at the membership's
-            first verified email. Sent inline, never stored in plaintext; the
-            answer reports `recovery_codes_emailed`. Default `false`.
+            DEPRECATED, accepted and IGNORED (owner ruling 2026-12-12, F6):
+            recovery codes are never emailed. The on-screen copy is the only
+            copy. Sending it only makes the answer carry
+            `recovery_codes_emailed: false`. Default `false`.
 
     PasskeyCeremony:
       type: object
@@ -1885,11 +1891,10 @@ components:
         recovery_codes_emailed:
           type: boolean
           description: |
-            ADR-126 D4 F4 rule 8. Present only when the request set
+            DEPRECATED. Present only when the request set the retired
             `email_recovery_codes: true` AND this call issued `recovery_codes`.
-            `true`: one copy was sent to the membership's first verified email.
-            `false`: no verified email, or the send failed; the codes above are
-            still the person's only copy, so show them.
+            Always `false` (F6: codes are never emailed); the codes above are
+            the person's only copy, so show them.
 
     PasskeyRegisterFinishRequest:
       type: object
@@ -1908,12 +1913,10 @@ components:
           type: boolean
           default: false
           description: |
-            ADR-126 D4 F4 rule 8 (the person's opt-in). When this call issues
-            recovery codes (the passkey is the membership's first second
-            factor), also email ONE copy of them to the membership's first
-            verified email. The message is sent inline and the codes are never
-            stored in plaintext; the answer reports `recovery_codes_emailed`.
-            Ignored when no codes are issued. Default `false`: nothing is sent.
+            DEPRECATED, accepted and IGNORED (owner ruling 2026-12-12, F6):
+            recovery codes are never emailed; the on-screen copy is the only
+            copy. Sending it only makes the answer carry
+            `recovery_codes_emailed: false`. Default `false`.
 
     AuthenticatorModelsResponse:
       type: object
@@ -2112,10 +2115,9 @@ components:
         recovery_codes_emailed:
           type: boolean
           description: |
-            ADR-126 D4 F4 rule 8. Present only when the request set
+            DEPRECATED. Present only when the request set the retired
             `email_recovery_codes: true` AND this verify issued
-            `recovery_codes`. `false` means no verified email or the send
-            failed; the codes on screen are then the only copy.
+            `recovery_codes`. Always `false` (F6: codes are never emailed).
 
     MFAChallengeResponse:
       type: object
@@ -3366,11 +3368,13 @@ components:
         otp_login_enabled:
           type: boolean
           description: |
-            Gates `POST /auth/login` with `grant_type=otp` (the
-            single-factor "manager hands SA an OTP, SA types phone +
-            OTP" flow — see `LoginRequestOTP`). `grant_type` is the
-            RFC 6749 credential-exchange parameter; the OTP login has
-            no `method` field. Default false.
+            Gates `grant_type=otp` for every code that is not an emailed
+            code: a human's SMS/WhatsApp code on `POST /auth/login`, and a
+            service account's code on `POST /auth/token` (a service
+            account's code on `/auth/login` is refused, see
+            `LoginRequestOTP`). `grant_type` is the RFC 6749
+            credential-exchange parameter; the OTP login has no `method`
+            field. Default false.
         email_otp_login_enabled:
           type: boolean
           description: |
@@ -5127,7 +5131,7 @@ components:
     # CreateRealmRequest / Realm DTOs were removed in v0.5.0 alongside
     # POST /realms (see ADR-043 / ADR-044). Partner realms are created
     # via POST /platforms (PlatformCreate); the base realm is created by
-    # cmd/realmid-seed.
+    # the ADR-127 bootstrap migration (`realmid migrate`).
 
     CreateAPIKeyRequest:
       type: object
@@ -7148,7 +7152,7 @@ paths:
 
         When this passkey becomes the membership's FIRST second factor, the
         answer also carries `recovery_codes`, shown once (ADR-126 F4), and, when
-        the request set `email_recovery_codes: true`, `recovery_codes_emailed`.
+        the request set the retired `email_recovery_codes: true`, `recovery_codes_emailed: false` (codes are never emailed, F6).
         Audited `passkey.register`; the person gets a `passkey_added` notice.
       requestBody:
         required: true
@@ -8190,9 +8194,11 @@ paths:
               schema: { $ref: '#/components/schemas/StatusOK' }
         '400':
           description: |
-            verification_failed — the DNS TXT lookup did not (yet)
-            produce the expected record; the primary failure mode
-            (retry after DNS propagation). The claim stays pending.
+            `dns_record_not_found` — the DNS TXT lookup found no record yet (the
+            primary failure mode; retry after DNS propagation). `verification_failed`
+            — a record or proof was found but does not match, or could not be
+            fetched. Messages are plain and never carry resolver internals.
+            The claim stays pending.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -9040,7 +9046,7 @@ paths:
   #
   # POST /realms was deleted in this same cut; partner realms are
   # provisioned via POST /platforms (self-serve), and the base realm is
-  # provisioned by cmd/realmid-seed.
+  # provisioned by the ADR-127 bootstrap migration.
 
   /platforms/{id}/api-keys:
     parameters:
@@ -11999,6 +12005,10 @@ paths:
         can read this record but CANNOT read `GET /tenants/{id}/users` — that
         gate has no parent branch, deliberately. All three are best-effort:
         absent means "not computed", never `0`.
+
+        A caller whose OWN membership in this tenant is suspended or
+        deactivated is refused with `403 user_suspended` rather than the
+        generic `forbidden`, so a console can explain it.
       responses:
         '200':
           description: OK
@@ -12181,6 +12191,48 @@ paths:
         '403':
           description: forbidden (not the tenant owner)
         '400': { $ref: '#/components/responses/InvalidPageParams' }
+  /tenants/{id}/roles:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenants]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      summary: List the role catalog that governs this tenant
+      description: |
+        The narrow read an organisation needs to invite a member or change a
+        member's role. Returns the same `Role` list as `GET /platforms/{id}/roles`,
+        for the realm that GOVERNS this tenant (ADR-091): the platform realm for
+        an org, the BASE realm for a platform's admin tenant. The `platform_api`
+        bot role is never listed.
+
+        Gated on `users:manage` in THIS tenant (the tenant's owner holds it
+        implicitly). The realm-level `roles:read` that `GET /platforms/{id}/roles`
+        needs is not required, so an org owner can populate a role picker.
+        Another tenant's members, and a capped key without `users:manage`, get `403`.
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+        - in: query
+          name: cursor
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoleListPage' }
+        '400': { $ref: '#/components/responses/InvalidPageParams' }
+        '403':
+          description: forbidden | missing permission users:manage
+        '404':
+          description: tenant_not_found (governing realm could not be resolved)
   /tenants/{id}/users:
     get:
       tags: [Tenants]
@@ -13914,7 +13966,9 @@ paths:
         direct parent** (ADR-077 §4 tier-2 break-glass, G-014 gate — never a
         grandparent; a reset never grants login). Emails the affected user for
         tamper-evidence (ADR-079), labelled by who reset it (self / admin /
-        parent). The OWNER's MFA is reset only by the owner, the direct
+        parent), **unless the reset removed nothing** (no authenticator app
+        and no passkey): then no email is sent, and the audit rows are still
+        written (owner ruling 2026-12-06, 10-Q8). The OWNER's MFA is reset only by the owner, the direct
         parent's break-glass, or a realm M2M principal; an in-tenant
         `users:manage` holder still resets everyone else (ADR-077 §4 amendment).
 
@@ -13949,6 +14003,8 @@ paths:
             in-tenant admin rather than the owner
             | mfa_reset_self — `uid` is the caller's own row; remove your own
             factor with `DELETE /auth/mfa` and a current code (ADR-077 AF-077.1)
+        '404':
+          description: user_not_found — `uid` is not a member of this organization
 
   # ---- ADR-047 §3: GET /me ----
   /me:

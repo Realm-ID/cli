@@ -7,8 +7,10 @@ context.
 
 ## Index
 
-56 entries. Newest first.
+58 entries. Newest first.
 
+- [2026-12-16 — Embedded issuer spec v0.154.0 -> v0.159.0; the per-tenant role list gets no command yet (v0.10.3)](#2026-12-16--embedded-issuer-spec-v01540---v01590-the-per-tenant-role-list-gets-no-command-yet-v0103)
+- [2026-12-16 — A release tag counts only CI runs on main (owner ruling)](#2026-12-16--a-release-tag-counts-only-ci-runs-on-main-owner-ruling)
 - [2026-12-15 — The gofmt check passed when gofmt itself failed (RCA)](#2026-12-15--the-gofmt-check-passed-when-gofmt-itself-failed-rca)
 - [2026-12-15 — README from-source install never worked; partner names reworded; v0.10.2 is the first release through the tag gate (RCA)](#2026-12-15--readme-from-source-install-never-worked-partner-names-reworded-v0102-is-the-first-release-through-the-tag-gate-rca)
 - [2026-12-15 — Script tests: pin-freshness selftest needs its own git identity (RCA)](#2026-12-15--script-tests-pin-freshness-selftest-needs-its-own-git-identity-rca)
@@ -65,6 +67,19 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-16 — Embedded issuer spec v0.154.0 -> v0.159.0; the per-tenant role list gets no command yet (v0.10.3)
+
+- **Why.** Owner ruling 2026-12-16: update the built-in spec to the live issuer release and release the CLI. A new command that needs a naming choice is parked, not guessed.
+- **What moved.** One new path, `GET /tenants/{id}/roles`; the rest of the diff is description and error-answer text. The help of the root, nine resource groups and the `tenants` verbs is identical before and after.
+- **The new path has no command.** It derives `roles list`, which `GET /platforms/{id}/roles` already holds; the collision rule keeps the platform route (20 of 20 runs bind it). It is reachable with `realm-id api`. A command for it needs a name (for example `roles list --tenant`), so it waits for the owner; filed in `TODO.md`.
+
+## 2026-12-16 — A release tag counts only CI runs on main (owner ruling)
+
+- **Why.** `scripts/require_green.py` counted a manual run from ANY branch. Someone could start CI by hand on an unmerged branch, get green, and push a release tag on a commit nobody merged.
+- **Decision (owner, 2026-12-16).** A run counts only when it ran on `main`, by push or by hand. A hotfix is merged before it is tagged.
+- **Also fixed.** A JSON list from `gh` printed a traceback; it is now "cannot verify" (exit 2). It refused before too.
+- Tests first, 4 seen red. The same file and tests are in sdk.
 
 ## 2026-12-15 — The gofmt check passed when gofmt itself failed (RCA)
 

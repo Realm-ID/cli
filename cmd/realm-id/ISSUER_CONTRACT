@@ -8,9 +8,9 @@
 #
 # issuer_tag is the IDENTITY (a deployment); spec_info_version is what the spec
 # calls itself and does NOT uniquely name a release.
-issuer_tag=v0.154.0
+issuer_tag=v0.159.0
 issuer_repo=Realm-ID/issuer
 spec_path=docs/swagger.yaml
-spec_info_version=0.71.0
-spec_sha256=b71d4e3411e6a579e147e402bf9c39a0384f7e5d635eccab1512611aac932d92
-vendored_at=2026-12-03
+spec_info_version=0.72.0
+spec_sha256=9ccddef1a2b85365e5c59d2ab5c3c48be19821bb04c6f1d56ff3bea1967d5971
+vendored_at=2026-12-16

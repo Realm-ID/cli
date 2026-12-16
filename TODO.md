@@ -82,6 +82,9 @@ warning against concurrent `auth login`); these are the code fixes.
 
 - [ ] `scripts/check_secrets.py` — the secret scan does not read annotated tag messages, so a secret written in one would be published unscanned. The fix belongs in the shared scanner; change it there, then re-vendor this copy. Do not edit the vendored scanner here.
 
+- [ ] **`GET /tenants/{id}/roles` has no command** (2026-12-16, issuer spec v0.159.0). It derives `roles list`, which the platform route holds. Pick a name
+      with the owner (for example `roles list --tenant <id>`), then add it. Until then: `realm-id api GET /tenants/<id>/roles`. Why: `DECISIONS.md` 2026-12-16.
+
 ## Tracked privately
 
 Some items for this repo are tracked in a private tracker.
