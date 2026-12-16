@@ -101,6 +101,8 @@ type command struct {
 	Query   []queryParam
 	HasBody bool
 	Summary string
+	// ByTenant is the route an explicit --tenant selects instead (see tenantVariants).
+	ByTenant *command
 }
 
 // actionVerbs maps a trailing static action segment to a CLI verb. Anything in
@@ -550,6 +552,13 @@ func classifyParam(segs []string, i int) pathParam {
 	}
 }
 
+// tenantVariants names the commands whose dropped tenant-scoped route stays reachable
+// through an explicit --tenant. Key: "<group> <verb>"; value: the spec path. A reviewed
+// list, not a rule: each entry is an owner decision (DECISIONS.md 2026-12-16).
+var tenantVariants = map[string]string{
+	"roles list": "/tenants/{id}/roles",
+}
+
 // buildCommands parses the embedded spec into the deduped command tree. On a
 // (group, verb) collision (the inevitable result of flattening a hierarchical
 // API — e.g. platform- vs tenant-scoped identity-providers), the variant with
@@ -612,6 +621,15 @@ func buildCommands() (cmds []command, dropped []command, err error) {
 				}
 				continue
 			}
+			chosen[key] = c
+		}
+	}
+
+	for _, d := range dropped {
+		name := strings.Join(d.Group, " ")
+		key := name + "\x00" + d.Verb
+		if c := chosen[key]; tenantVariants[name+" "+d.Verb] == d.Path && c.Method == d.Method {
+			c.ByTenant = &d
 			chosen[key] = c
 		}
 	}

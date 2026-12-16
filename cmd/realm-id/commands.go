@@ -151,6 +151,10 @@ func runCommand(cfg *Config, cmd command, args []string) int {
 		return exitOK
 	}
 
+	if cmd, err = selectRoute(cmd, pf); err != nil {
+		return failCode(err, exitUsage)
+	}
+
 	// Resolve path params.
 	path := cmd.Path
 	for _, p := range cmd.Params {
@@ -216,6 +220,25 @@ func runCommand(cfg *Config, cmd command, args []string) int {
 		return fail(err)
 	}
 	return exitForStatus(resp.StatusCode)
+}
+
+// selectRoute swaps in the tenant-scoped route when --tenant is passed to a command that has
+// one. Only the flag counts, never the saved tenant: login can save one by itself, and that
+// must not change which list a command returns.
+func selectRoute(cmd command, pf *parsedFlags) (command, error) {
+	tenant, given := pf.vals["tenant"]
+	if cmd.ByTenant == nil || !given {
+		return cmd, nil
+	}
+	if tenant == "" {
+		return cmd, fmt.Errorf("--tenant is empty: pass a tenant id, or leave the flag out")
+	}
+	for _, other := range []string{"platform", "id"} {
+		if _, both := pf.vals[other]; both {
+			return cmd, fmt.Errorf("--tenant and --%s name two different lists: pass only one", other)
+		}
+	}
+	return *cmd.ByTenant, nil
 }
 
 // resolveParam fills a path param from active context or an explicit flag.
@@ -360,6 +383,10 @@ func printCommandHelp(w io.Writer, cmd command) {
 		default:
 			fmt.Fprintf(w, "  --%-14s (required)\n", p.Name+" <val>")
 		}
+	}
+	if cmd.ByTenant != nil {
+		fmt.Fprintf(w, "  --tenant <id>     instead of --platform: %s %s\n", cmd.ByTenant.Method, cmd.ByTenant.Path)
+		fmt.Fprintf(w, "                    (%s; the saved tenant is not used)\n", cmd.ByTenant.Summary)
 	}
 	for _, q := range cmd.Query {
 		fmt.Fprintf(w, "  --%-14s %s\n", q.Name+" <val>", queryParamLabel(cmd.Method))

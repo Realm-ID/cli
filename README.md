@@ -45,6 +45,7 @@ realm-id config list                 # show the active configuration
 # typed command tree — gcloud-shaped <resource> <verb>, generated from the spec
 realm-id platforms list-mine
 realm-id roles list --platform plt_abc
+realm-id roles list --tenant ten_123     # the roles you can give members of one tenant
 realm-id roles create --platform plt_abc --field name=editor --field description="Can edit"
 
 # ADR-097 scope rename — realm-wide, one transaction, over every user API key
@@ -202,7 +203,11 @@ rebuild. Mapping: REST resource → noun, method → verb (`list`/`describe`/`cr
   session is the bearer. `rk_live_` in `REALM_ID_API_KEY` exits 2 (see below).
 - **Collisions** — where a hierarchical API flattens to the same `resource verb`
   (e.g. platform- vs tenant-scoped `identity-providers list`), the broadest-scope
-  variant wins; the narrower ones stay reachable via `realm-id api`.
+  variant wins; the narrower ones stay reachable via `realm-id api`. One command carries both:
+  `roles list` reads the platform's roles, and `roles list --tenant <id>` reads the roles that
+  can be given to members of that tenant (it needs `users:manage` there, not access to the
+  platform's roles). Only the flag selects the tenant route; a tenant saved with
+  `config set tenant` does not. `--tenant` together with `--platform` (or `--id`) exits 2.
 - **Unrecognised segments** — a trailing path segment the generator can classify
   as neither a collection nor an action produces **no command at all** (use
   `realm-id api`), and fails the build's own test until someone names it. It is

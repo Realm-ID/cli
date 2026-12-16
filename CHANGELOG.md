@@ -3,6 +3,16 @@
 Release notes for consumers of the binary. **WHAT shipped** lives here, the
 **WHY** lives in `DECISIONS.md`, and open work lives in `TODO.md`.
 
+## Unreleased
+
+### Added
+
+- **`realm-id roles list --tenant <id>`** lists the roles that can be given to members of one tenant (`GET /tenants/{id}/roles`). It needs `users:manage` in that tenant, not access to the platform's roles. Without `--tenant` the command reads the platform's roles, as before; a tenant saved with `config set tenant` does not change it.
+
+### Changed
+
+- **`roles list` no longer ignores `--tenant`.** Before, the flag was silently dropped and the platform's roles came back. `--tenant` together with `--platform` (or `--id`), or with an empty value, now exits 2.
+
 ## v0.10.3 — issuer spec v0.159.0; no command changes (2026-12-16)
 
 ### Changed

@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-58 entries. Newest first.
+59 entries. Newest first.
 
+- [2026-12-16 — `roles list --tenant` reads the per-tenant role list (owner ruling)](#2026-12-16--roles-list---tenant-reads-the-per-tenant-role-list-owner-ruling)
 - [2026-12-16 — Embedded issuer spec v0.154.0 -> v0.159.0; the per-tenant role list gets no command yet (v0.10.3)](#2026-12-16--embedded-issuer-spec-v01540---v01590-the-per-tenant-role-list-gets-no-command-yet-v0103)
 - [2026-12-16 — A release tag counts only CI runs on main (owner ruling)](#2026-12-16--a-release-tag-counts-only-ci-runs-on-main-owner-ruling)
 - [2026-12-15 — The gofmt check passed when gofmt itself failed (RCA)](#2026-12-15--the-gofmt-check-passed-when-gofmt-itself-failed-rca)
@@ -67,6 +68,14 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-16 — `roles list --tenant` reads the per-tenant role list (owner ruling)
+
+- **Why.** Owner ruling 2026-12-16 on the name parked in the v0.10.3 entry below. An organization's owner may read `GET /tenants/{id}/roles` but not the platform's roles, so `roles list` was no use to them.
+- **How.** The collision rule is unchanged: the platform route keeps `roles list`. `tenantVariants` in `spec.go` is a reviewed list, with one entry today, that attaches the dropped tenant route to the chosen command. The other collisions (for example `identity-providers list`) are not opted in: each needs its own ruling.
+- **Only the flag selects it.** A tenant saved in config does not: login can save one automatically, so reading config would silently change what `roles list` returns for existing users.
+- **Ambiguous input exits 2.** `--tenant` with `--platform` or `--id` names two lists, and an empty `--tenant` (an unset shell variable) must not fall back to the saved tenant or to the platform's roles.
+- **Not released.** The release is a separate ask.
 
 ## 2026-12-16 — Embedded issuer spec v0.154.0 -> v0.159.0; the per-tenant role list gets no command yet (v0.10.3)
 
