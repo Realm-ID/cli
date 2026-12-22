@@ -3,6 +3,10 @@
 Release notes for consumers of the binary. **WHAT shipped** lives here, the
 **WHY** lives in `DECISIONS.md`, and open work lives in `TODO.md`.
 
+## Unreleased
+
+- **`realm-id explain` knows `invalid_bearer`.** The embedded error reference is re-vendored from sdk `c030413`: `invalid_bearer` (a refused platform token, issuer v0.161.0) replaces `bff_bearer_invalid` and `bff_bearer_expired`, and the never-emitted `bff_bearer_invalid_role` is gone.
+
 ## v0.11.0 — `roles list --tenant` (2026-12-16)
 
 ### Added

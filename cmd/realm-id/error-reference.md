@@ -30,7 +30,7 @@ These fire from `realm.verify(token)`.
 | `expired`             | `exp` is in the past beyond leeway.                                 | Return 401. Client should refresh and retry.                                             |
 | `not_yet_valid`       | `nbf` is in the future beyond leeway.                               | Reject. Likely clock skew if seen often.                                                 |
 | `unknown_kid`         | Token's `kid` header is not in the (refetched) JWKS.                | Reject. Indicates key rotation that hasn't completed, or a forged token.                 |
-| `jwks_fetch_failed`   | JWKS HTTP fetch returned non-200 or transport failed.               | Treat as transient. The SDK does not retry; caller may.                                  |
+| `jwks_fetch_failed`   | JWKS fetch failed, returned a non-2xx status, or returned a body that is not a usable key set (SPEC §2; a `2xx` other than `200`, absent `keys`, kid-less keys and unusable key material are handled this way from go `0.79.0` and the next ts and java release). | Treat as transient. The SDK does not retry; caller may.                                  |
 
 ## Auth-flow codes
 
@@ -82,11 +82,9 @@ as `code`. HTTP status is in brackets.
 | `keyless_api_key` | [401] The api key is not bound to a bot user. | Re-provision the key. |
 | `refresh_invalid` | [401] The refresh token is expired, revoked, or was replayed. Terminal. | Send the user through sign-in again; retrying cannot help. |
 | `m2m_refresh_withdrawn` | [401] The session came from an api key or workload assertion and has no refresh token. | Mint again from the key or assertion; do not refresh. From the split-signing release (R79, `### Breaking`) this also covers a session started by a `user_api_key` sign-in. |
-| `bff_bearer_invalid` | [401] The platform bearer on an `/auth/*` call has a bad signature or audience, or its session is revoked. | Fetch a fresh platform token. |
-| `bff_bearer_expired` | [401] The platform bearer has expired. | Fetch a fresh platform token and retry. |
+| `invalid_bearer` | [401] The platform token sent as the `Authorization` bearer was refused: expired, not yet valid, bad signature or algorithm, unknown key, wrong audience, wrong issuer (on `/auth/*` a token for another realm answers `bff_bearer_realm_mismatch` instead), malformed, unknown realm, or its session revoked. The SDK raises it as code `unauthorized` with `details.server_code` = `invalid_bearer`. Issuers before v0.161.0 answered `bff_bearer_invalid` or `bff_bearer_expired` on `/auth/*` calls, and `unauthorized` elsewhere. | From go 0.84.0, ts 0.71.0 and java 0.67.0 the SDK mints a fresh platform token and resends once, except on calls that spend a one-use secret (sign-in, token refresh, MFA verify, recovery code, OTP verify, password reset, invitation accept; SPEC §4.0 rule 4b). Those are never resent: let the person try again, because the bearer is checked before the secret is used. Older SDKs do not retry this code. If it keeps failing, check the platform key is live and belongs to this realm. |
 | `bff_bearer_realm_mismatch` | [401] The platform bearer was issued for a different realm. | Use the bearer for the realm you are calling. |
 | `bff_bearer_invalid_tenant` | [401] The bearer's tenant is not this realm's admin tenant. | Use a platform token, not an org user's token. |
-| `bff_bearer_invalid_role` | [401] The bearer is not a platform-API or owner token for this realm. | Use the platform key's token. |
 | `x_user_token_invalid` | [401] `X-User-Token` has no subject. | Forward a token the issuer minted. |
 | `x_user_token_realm_mismatch` | [401] `X-User-Token` belongs to a different realm than the bearer. | Pair tokens from the same realm. |
 | `insufficient_scope` | [401] A revocation token was presented where it may not bulk-revoke sessions. | Use the user's access token. |
@@ -109,7 +107,7 @@ as `code`. HTTP status is in brackets.
 | `realm_suspended` | [410] The realm is suspended or deactivated. | Surface a service-unavailable message; do not retry. |
 | `mfa_registration_required` | [412] Sign-in, or an MFA-protected route behind the SDK middleware or `POST /auth/mfa/challenge`, is blocked until the user has a usable second factor; the envelope carries an enroll-scoped challenge token. **From the SDK middleware since go `0.77.0` / ts `0.64.0` / java `0.61.0`; read the token with the error's `MFAChallenge()` / `mfaChallenge()` / `getMfaChallenge()` accessor (SPEC §3.2):** go `v0.76.0` / ts `0.63.0` / java `0.60.0` middlewares still answer `mfa_required` with an empty token. | The token does not enrol by itself: `POST /auth/mfa/enroll` (refresh-token authed) writes the secret, then confirm a code on `/auth/mfa/verify` with an enroll-scoped token. |
 | `first_login_pending_approval` | [412] First sign-in on a recently vacated contact awaits the tenant owner's approval. | Tell the user to wait for the owner; nothing to retry. |
-| `mfa_too_many_fails` | [429] This user's MFA is locked: 10 wrong codes (verify, recovery-code redeem, or `DELETE /auth/mfa`) within a rolling 24 hours lock the membership for 15 minutes, doubling on each repeat up to 24 hours. A correct code clears the count. The lock spans sessions, so restarting sign-in does not lift it. | Back off until the lock expires; do not retry in a loop and do not restart sign-in. |
+| `mfa_too_many_fails` | [429] This user's MFA is locked: 10 wrong codes (verify, recovery-code redeem, or `DELETE /auth/mfa`) within a rolling 24 hours lock the membership for 15 minutes, doubling on each repeat up to 24 hours. A correct code clears the count. The membership lock spans sessions, so restarting sign-in does not lift it. 5 wrong codes in one sign-in session lock that session sooner (for 15 minutes after the last miss; restarting sign-in clears that lock but not the membership count). The response may carry a `Retry-After` header (seconds); when present, wait at least that long. It gives the seconds left on whichever lock is in force (membership first), rounded up, at least 1. Older issuers do not send it; treat it as optional. | Back off for `Retry-After` seconds when present (Go `RetryAfter`, ts `retryAfterSeconds`, Java `getRetryAfter()`); do not retry in a loop. Restarting sign-in does not lift the membership lock. |
 | `login_throttled` | [429] Too many attempts for this identifier; counted on the identifier as sent, so unknown and known ones throttle alike. | Wait before retrying. |
 | `reset_throttled` | [429] Too many reset links were sent for this member in the last hour. | Wait before sending another. |
 | `store_unavailable` | [503] The issuer could not count the realm's sign-in methods, so it changed nothing (fail closed). | Retry shortly; nothing was written. |
@@ -242,6 +240,7 @@ Inviting people, accepting or leaving an organization, and transferring ownershi
 | `recipient_contact_unproven` | [400] The address given as new owner is not a proven contact in this organization. | Name the recipient with `owner_user_id`, or have them verify the address first. |
 | `recipient_not_member` | [400] The new owner is not a member of this organization. | Add them as a member first. |
 | `recipient_not_active` | [400] The new owner is a member but not active. | Pick an active member. |
+| `recipient_not_human` | [400] The new owner is not a person: a `kind=service` account, the realm's `platform_api` bot included. Only a person may own an organization, on both transfer paths (the owner's own and the parent organization's). Nothing is written. Added after spec 0.68.0 (unreleased). | Name a human member as the new owner. |
 | `conflicting_outgoing_disposition` | [400] `leave_entirely` and `suspend_outgoing_owner` were both set. | Send only one. |
 | `owner_transfer_requires_human` | [403] An owner-initiated transfer was attempted with a platform-scoped or tenant-less token. | Make the call with the current owner's own user session. |
 | `tenant_deleted` | [409] Patching an organization that has been deleted. | A deleted organization cannot be revived this way. |
@@ -286,6 +285,7 @@ HTTP status is in brackets.
 | `missing_code` | [400] MFA step-up was called without `code`. | Send the TOTP code. |
 | `not_enrolled` | [400] MFA step-up for a user who has not enrolled, or has not confirmed enrolment. | Enrol and confirm first. |
 | `already_enrolled` | [409] Starting TOTP enrolment for a user who is already enrolled. | Reset the enrolment first. |
+| `mfa_reset_self` | [403] An admin MFA reset (`DELETE /tenants/{id}/users/{uid}/mfa`) named the caller's own row, the owner included (issuer `v0.154.4`, ADR-077 AF-077.1). | Remove your own factor with `DELETE /auth/mfa` and a current code; an admin reset is for another member's row. |
 | `invalid_cursor` | [400] `cursor` is not one this server issued. | Omit it for the first page, or pass the previous `next_cursor` unchanged. |
 | `invalid_limit` | [400] `limit` is not a whole number of at least 1. | Fix it, or omit it for the default of 50. |
 | `session_not_found` | [404] No such session for this identity in the realm. | Re-list sessions. |
@@ -395,6 +395,7 @@ Signing in with a workload's OIDC token, and managing trust bindings
 | `invalid_mapped_role` | [400] The role a binding maps to does not exist, is disabled, or cannot be held by a service principal (or the realm's role catalog cannot be resolved). | Map to an enabled role that service accounts may hold. |
 | `binding_exists` | [409] An active binding with these `match_claims` already exists. | Use the existing one, or revoke it first. |
 | `binding_not_found` | [404] No such binding. | Re-list the bindings. |
+| `binding_requires_repository_ids` | [401] A GitHub federation exchange matched only a binding that names the repository but not its `repository_id` and `repository_owner_id`, and the realm has stopped accepting such bindings. | Re-create the binding with both `repository_id` and `repository_owner_id`, then retry the exchange. |
 
 ## Platform-token and authorization codes
 
@@ -402,7 +403,7 @@ HTTP status is in brackets.
 
 | Code | When | What to do |
 | --- | --- | --- |
-| `wrong_scope` | [401] A route that needs a platform token was called with a token that is not a platform-class token. | Use the platform token (exchange the platform API key). |
+| `platform_bearer_required` | [401] A route that needs a platform token was called with an `Authorization` bearer that is not a platform token (a user, key, service-account or integration token). Also listed under the split-signing codes below. | Send your platform token in `Authorization` (exchange the platform API key); the user's token goes in `X-User-Token`. |
 | `realm_mismatch` | [403] The platform token's realm is not the realm in the path; or a platform token tried to mint or manage user API keys for a realm other than its own. | Call with the right realm's token. |
 | `tenantless_principal` | [403] The credential carries no tenant, so it cannot be authorized for a tenant-scoped decision. | Use a credential bound to a tenant. |
 | `role_owner_only` | [403] Seating a member at a role that confers administrative authority, by someone who is not the organization owner. | Ask the owner. |
@@ -530,6 +531,7 @@ phone-proof flows. HTTP status is in brackets. The 409 bodies carry their offend
 | --- | --- | --- |
 | `idempotency_key_reused` | [422] The same `Idempotency-Key` was sent with a different body. Added in spec 0.65.0 (unreleased). | A key names ONE request. Generate a new key for a different body. |
 | `idempotency_in_progress` | [409] A duplicate arrived while the first request with that key is still running. Added in spec 0.65.0 (unreleased). | Wait and retry with the SAME key and body; you then get the stored response. |
+| `idempotency_replay_unavailable` | [503] The first request with that key finished, but its stored response cannot be read right now. Issuer v0.159.2. | The create already ran, so do NOT send it again with a new key. Retry later with the SAME key and body, or list the resource to find what was created. |
 
 Swagger 0.65.0 lists these two only in the parameter description, not on the operations'
 responses (critic finding #6, unresolved at the issuer). A request without the header behaves as before.
@@ -656,17 +658,52 @@ Five codes from the owner opt-in for emailed sign-in codes and the guards that s
 
 Emailed codes are the partner realm owner's opt-in, per realm. They are never available on RealmID's own realm, and `delivery_mode: "email"` on `auth.sendLoginCode` for a realm that has not opted in is `403 method_not_enabled`.
 
+## Passkey codes (issuer ADR-126)
+
+Codes from the passkey (WebAuthn) routes, from the delink and address-edit reason rules, and from the MFA method check. HTTP status is in brackets. A passkey sign-in assertion that fails for any reason is the generic `invalid_credentials` (no enumeration).
+
+| Code | When | What to do |
+| --- | --- | --- |
+| `passkeys_disabled` | [403] The realm's passkey switch is off (`passkeys.enabled: false`), or the deployment has no passkey support. | Show no passkey option. A realm owner turns it on in realm config. |
+| `passkey_rp_id_unset` | [409] A passkey ceremony ran on a realm with no `passkeys.rp_id`. | Nothing a member can do. The realm owner sets the RP ID. |
+| `passkey_origins_unset` | [409] The realm has an RP ID but accepts no origin: no enabled web identity provider has an `allowed_origins` entry under the RP ID. Besides a ceremony, three writes answer it so passkeys are never on without one: a config PATCH that turns passkeys on or sets or changes `passkeys.rp_id` with no such origin under the resulting RP ID, and a web identity provider PATCH or DELETE that would take a realm with passkeys on from one accepted origin to none. Related origins served at `/.well-known/webauthn` do NOT satisfy the write check. | The realm owner adds the app's origin to a web identity provider's `allowed_origins` under the RP ID first; to remove the last origin, turn passkeys off first. |
+| `passkey_sign_in_disabled` | [403] The realm's `password_login_enabled` is off, so passkey first-factor sign-in is refused (at `login/begin`, at `grant_type: passkey`, and on minting from an existing passkey session). | Offer another sign-in method, or the realm owner turns password login back on. |
+| `passkey_ceremony_invalid` | [400] The ceremony id is missing, expired, already used or bound to another request. | Start the ceremony again. |
+| `passkey_verification_failed` | [400] Registration (or an enrol-scoped MFA verify) failed: bad attestation, origin or RP mismatch, or user verification missing. Not counted as an MFA miss. | Retry the ceremony; check the page origin is an accepted one. |
+| `passkey_needs_fresh_sign_in` | [409] Registering needs a sign-in newer than 5 minutes (no MFA on the session), or the session is a device session, or the sign-in that seeded the ceremony has since been delinked. | Sign in again, then retry. |
+| `passkey_already_registered` | [409] This credential is already registered in the realm. | Tell the person this authenticator is already added. |
+| `passkey_not_found` | [404] The passkey id is not one of the caller's. | Refresh the list. |
+| `passkey_not_for_service_accounts` | [403] A passkey route was called on a `kind=service` account. | Passkeys are for people only. |
+| `passkey_not_offered` | [409] `POST /auth/mfa/passkey/begin`: the challenged account has no usable passkey. | Offer another MFA method. |
+| `passkey_second_factor_only` | [403] A passkey sign-in landed in an org that uses domain SSO. A passkey may only be a second factor there. `tenant_id` is in the error object. | Send the person through the org's SSO. |
+| `passkey_wrong_org` | [403] The `tenant_id` sent is not the org the passkey belongs to. The error never names the passkey's org. | Retry without `tenant_id` or with the right one. |
+| `tenant_mismatch` | [400] Sent by the RealmID BFF only, on `POST /auth/mfa/enroll/passkey/options`: the `tenant_id` sent is not the org of the session. | Switch to that organization and try again. |
+| `passkey_attestation_required` | [422] The realm requires attestation and the authenticator gave none verifiable. | Use another authenticator. |
+| `passkey_authenticator_not_allowed` | [422] The realm requires attestation and this authenticator model is not on its allow-list. | Use an allowed authenticator. |
+| `passkey_metadata_unavailable` | [503] The realm requires attestation and no FIDO metadata copy is loaded. | Retry later. Operator: check the metadata sweep. |
+| `passkey_rp_id_not_proven` | [400] `PATCH /platforms/{id}/config` set an `rp_id` that is not a candidate (a proven domain, the realm's own subdomain, or the hosted apex it already holds). | Pick one from `GET /platforms/{id}/passkeys/rp-id-candidates`. |
+| `passkey_rp_id_orphans` | [409] Changing the RP ID would orphan registered passkeys. `orphan_count` is in the error object. | Repeat with `confirm_orphans=<orphan_count>` if intended. |
+| `passkey_count_unavailable` | [503] The passkey count behind an RP ID change could not be taken. | Retry. Nothing was changed. |
+| `passkey_related_origin_not_proven` | [400] A related-origins PUT named an origin that is not `https://`, whose host is not a candidate host, is or is under the RP ID, or is a sixth registrable label. | Fix the list. |
+| `invalid_name` | [400] A passkey rename was empty or longer than 120 characters. | Send 1 to 120 characters. |
+| `last_mfa_factor` | [409] Deleting this passkey would remove the last MFA factor where MFA is required. | Enrol another factor first. |
+| `unknown_mfa_method` | [400] `/auth/mfa/verify` `method` is not `totp`, `otp` or `passkey` (`webauthn` is not a method name). | Send a supported method. |
+| `reason_required` | [400] A contact delink was sent with no body or no `reason`. | Send `reason: "not_this_person"`. |
+| `invalid_reason` | [400] A delink or address edit carried a `reason` other than `not_this_person`. | Send `not_this_person`. |
+| `delink_method_required` | [400] A delink with `reason: not_this_person` named no `method`. Nothing was revoked. | Send the `method` to cut. |
+| `delink_method_not_linkable` | [400] A delink with `reason: not_this_person` named `password` or `otp`, which are not linked identities. Nothing was changed. | Name a linked method, such as `google`. |
+
 ## Management / generic codes
 
 These fire from any HTTP-backed call.
 
 | Code            | When                                                                  | What to do                                                                                              |
 |-----------------|-----------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------|
-| `unauthorized`  | Server returned 401. API key revoked, platform token tampered, etc.   | Re-check credentials. The SDK will not retry.                                                            |
+| `unauthorized`  | Server returned 401. API key revoked, platform token tampered, etc.   | Re-check credentials. The SDK retries once only when the server code is `invalid_bearer` or the 401 has no code (see `invalid_bearer`); otherwise it does not retry. |
 | `forbidden`     | Server returned 403. Role does not permit the operation.              | Surface a permission error. Check that the API key's role covers the call.                              |
 | `not_found`     | Server returned 404.                                                  | Treat as resource-not-present. Useful for `realm.tenants.get(unknownId)`.                                |
 | `conflict`      | Server returned 409. Optimistic-concurrency or unique-constraint violation. | Re-fetch and retry, or surface to user (e.g. duplicate tenant name).                                |
-| `rate_limited`  | Server returned 429.                                                  | Read `Retry-After` from the error's `retryAfter` field (Go `RetryAfter`, ts `retryAfterSeconds`, Java `getRetryAfter()`). Back off and retry. |
+| `rate_limited`  | Server returned 429.                                                  | Read `Retry-After` from the error's `retryAfter` field (Go `RetryAfter`, ts `retryAfterSeconds`, Java `getRetryAfter()`). Back off and retry. The go, ts and java SDK middlewares relay `Retry-After` to the browser on every issuer response that carries it (go `0.79.0`; ts and java: the next release after ts `0.65.0` / java `0.62.0`). |
 | `bad_request`   | Server returned 400 / 412 with a non-mfa code, or the SDK rejected your input shape. | Inspect `details` for field-level info; fix the request.                                       |
 | `network`       | Transport failure — DNS, TCP, TLS handshake, timeout.                 | Treat as transient. The SDK does not retry; caller policy varies.                                       |
 | `server_error`  | Server returned 5xx, or returned an unexpected wire shape.            | Treat as transient. If repeating, capture the request id (in `details.request_id` if present) for support. |
