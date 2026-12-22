@@ -5,7 +5,7 @@ Release notes for consumers of the binary. **WHAT shipped** lives here, the
 
 ## Unreleased
 
-- **Issuer contract re-vendored at v0.161.0** (was v0.159.0), so the CLI matches the BFF it talks through. Two operations are new: `PUT /tenants/{id}/code` (set an organization's company code once) and `GET /me/search` (search what the signed-in person can open). An error code new in this range, `invalid_bearer`, is covered by `realm-id explain`.
+- **Issuer contract re-vendored at v0.161.0** (was v0.159.0), so the CLI matches the BFF it talks through. Two commands are new: `realm-id tenants code` sets an organization's company code once (`PUT /tenants/{id}/code`; it cannot be changed afterwards), and `realm-id me search` lists the platforms and organizations the signed-in person can open (`GET /me/search`). An error code new in this range, `invalid_bearer`, is covered by `realm-id explain`.
 - **`realm-id explain` knows `invalid_bearer`.** The embedded error reference is re-vendored from sdk `c030413`: `invalid_bearer` (a refused platform token, issuer v0.161.0) replaces `bff_bearer_invalid` and `bff_bearer_expired`, and the never-emitted `bff_bearer_invalid_role` is gone.
 
 ## v0.11.0 — `roles list --tenant` (2026-12-16)

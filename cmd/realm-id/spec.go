@@ -144,6 +144,12 @@ func actionVerb(method, seg string) (string, bool) {
 		// derives on its nearest static parent, so it is `proof confirm` (a reviewed
 		// group), not `contacts confirm`.
 		return seg, true
+	case "code":
+		// Added 2026-12-22 (owner ruling 07:12; ADR-062 §5) with the issuer v0.161.0
+		// re-vendor (issuer ADR-128): `PUT /tenants/{id}/code` is `tenants code`. It sets
+		// an organization's company code ONCE; it can never be changed afterwards. A PUT,
+		// not a DELETE, so the §5 delete filter does not apply.
+		return seg, true
 	case "check":
 		// Added 2026-12-03 (owner ruling; ADR-062 §5) with the issuer v0.154.0
 		// re-vendor (ADR-126): `POST /platforms/{id}/passkeys/related-origins/check`
@@ -478,6 +484,13 @@ func deriveCommand(method, path string) (group []string, verb string, ok bool) {
 
 	last := segs[len(segs)-1]
 	switch {
+	case method == "GET" && prefix == nil && len(segs) == 2 && segs[0] == "me" && last == "search":
+		// Added 2026-12-22 (owner ruling 07:12; ADR-062 §5) with the issuer v0.161.0
+		// re-vendor: `GET /me/search` is `me search`. Read-only: it lists the platforms
+		// and organizations the signed-in person can open. Path-aware, not an
+		// `actionVerb` case: that would also move `GET /admin/search` (the reviewed
+		// group `admin search`, unchanged) off its group onto `admin`.
+		return []string{"me"}, "search", true
 	case isParamSeg(last):
 		resource := nearestStaticBefore(segs, len(segs)-1)
 		if resource == "" {

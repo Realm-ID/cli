@@ -7,8 +7,9 @@ context.
 
 ## Index
 
-59 entries. Newest first.
+60 entries. Newest first.
 
+- [2026-12-22 — Expose me search and tenants code; red main RCA (issuer v0.161.0 re-vendor)](#2026-12-22--expose-me-search-and-tenants-code-red-main-rca-issuer-v01610-re-vendor)
 - [2026-12-16 — `roles list --tenant` reads the per-tenant role list (owner ruling)](#2026-12-16--roles-list---tenant-reads-the-per-tenant-role-list-owner-ruling)
 - [2026-12-16 — Embedded issuer spec v0.154.0 -> v0.159.0; the per-tenant role list gets no command yet (v0.10.3)](#2026-12-16--embedded-issuer-spec-v01540---v01590-the-per-tenant-role-list-gets-no-command-yet-v0103)
 - [2026-12-16 — A release tag counts only CI runs on main (owner ruling)](#2026-12-16--a-release-tag-counts-only-ci-runs-on-main-owner-ruling)
@@ -68,6 +69,18 @@ context.
 - [2026-08-05 — service mode never worked, and the test was holding it that way](#2026-08-05--service-mode-never-worked-and-the-test-was-holding-it-that-way)
 - [2026-07-24 — Re-sync vendored spec for owner-required tenant create (ADR-073 Amendment C)](#2026-07-24--re-sync-vendored-spec-for-owner-required-tenant-create-adr-073-amendment-c)
 - [2026-07-10 — Cover the device-login "approval-failed" poll branch](#2026-07-10--cover-the-device-login-approval-failed-poll-branch)
+
+## 2026-12-22 — Expose me search and tenants code; red main RCA (issuer v0.161.0 re-vendor)
+
+Symptom: CI was red on main at a85a19c (run 50996391960): `TestTopLevelResourceGroupsAreReviewed: NEW resource group "search" reached the binary` and `TestEverySpecSegmentIsClassified: trailing path segments the derivation cannot classify: [code]`.
+
+Root cause: the issuer v0.161.0 re-vendor added `GET /me/search` and `PUT /tenants/{id}/code`. The review tests require an explicit decision for every new group or segment, and none had been made.
+
+Why it wasn't caught: cli tests run only in CI (public repo), and the pre-push hook ran only the 8 fast prepush checks.
+
+Fix (owner ruling 2026-12-22 07:12, expose both): `realm-id me search` (read-only; `--q`, `--limit`) and `realm-id tenants code` (sets an organization's company code once, ADR-128; cannot be changed afterwards). `code` is an `actionVerb` case. `search` is a PATH-AWARE case in `deriveCommand` (GET, exactly `/me/search`), not an `actionVerb` case: that would also have moved `GET /admin/search`, the shipped reviewed group `admin search`, onto `admin`. Dispatcher ruling 29: renaming a shipped command is a decision nobody made. `/admin/search` has a positive-control row in the derivation table. ADR-062 section 5 is the DELETE filter, so the PUT needs no confirmation.
+
+Prevention: run `go test ./cmd/realm-id -run 'TestTopLevelResourceGroupsAreReviewed|TestEverySpecSegmentIsClassified|TestVendoredSpec'` in Docker after every spec re-vendor. Proposal, script NOT changed: `scripts/revendor-spec.sh`'s 'Next:' hint could run that command automatically.
 
 ## 2026-12-16 — `roles list --tenant` reads the per-tenant role list (owner ruling)
 

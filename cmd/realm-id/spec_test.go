@@ -521,6 +521,11 @@ func TestActionSegmentsDeriveOnTheirParentResource(t *testing.T) {
 		{"POST", "/me/contacts/{contact_id}/proof", "contacts", "proof"},
 		{"POST", "/me/contacts/{contact_id}/proof/confirm", "proof", "confirm"},
 		{"POST", "/tenants/{id}/invitations/{inviteId}/resend", "invitations", "resend"},
+		// Owner ruling 2026-12-22 (issuer v0.161.0 re-vendor): both new operations are typed.
+		{"GET", "/me/search", "me", "search"},
+		{"PUT", "/tenants/{id}/code", "tenants", "code"},
+		// Positive control: the path-aware `me search` must not move the staff search.
+		{"GET", "/admin/search", "admin search", "list"},
 	}
 	for _, tc := range cases {
 		g, v, ok := deriveCommand(tc.method, tc.path)
