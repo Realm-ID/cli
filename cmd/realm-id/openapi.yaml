@@ -229,7 +229,7 @@ info:
     TOTP typed at sign-in does not count. A `412` is never cached by
     `Idempotency-Key`. Some existing bindings will be disabled; the release
     notice lists which.
-  version: 0.72.0
+  version: 0.75.0
   contact:
     name: RealmID
     url: https://realmid.dev
@@ -366,6 +366,21 @@ components:
         is still running is `409 idempotency_in_progress`. A request without
         the header behaves as before.
 
+        The stored response body is encrypted at rest (Cloud KMS, bound to the
+        record's own key) wherever the issuer has a KMS key; a replay returns
+        the same status, content type and bytes. If the body cannot be stored
+        encrypted, nothing is stored and a retry runs the create again, so
+        a second resource is created. Sealing can delay the answer by up to
+        3 seconds; a caller that timed out should list before retrying. A
+        caller that hangs up while the create runs does not stop it: the
+        create finishes (within 50 seconds) and its real answer is stored
+        and replayed. A create that runs longer is answered `408`, and it
+        may still have succeeded: repeats answer
+        `409 idempotency_in_progress` for up to 5 minutes from the first
+        request, then run the create again, so list first. If a stored body cannot be decrypted on a
+        replay, the create is NOT run again: the answer is
+        `503 idempotency_replay_unavailable`.
+
   schemas:
     Error:
       type: object
@@ -392,7 +407,22 @@ components:
 
         - `invalid_credentials` — bad password / token / OTP.
         - `invalid_audience` — id-token `aud` not registered (ADR-046).
-        - `invalid_token` — malformed / expired bearer.
+        - `unauthorized` — outside the `/auth/*` escort gate: no `Authorization`
+          bearer at all ("missing bearer"; on the escort gate that is
+          `bff_bearer_required`, below),
+          and every other generic 401 a handler builds (a wrong code, a bad
+          challenge token, a missing refresh token, …). Not a retry signal.
+        - `invalid_bearer` — **401** (ADR-121 § Amendment 2026-12-21; released in
+          v0.161.0): the `Authorization` bearer (the platform token) was
+          presented and did not verify: expired, not yet valid, bad signature,
+          unknown `kid`, wrong issuer, audience or algorithm, malformed, unknown
+          realm, or its session revoked. Message `invalid bearer`. The SDKs
+          re-mint the platform token and retry once on this code (or a
+          code-less 401) and on no other 401. Before this amendment the same
+          refusal answered `unauthorized`. **BREAKING** (owner 2026-12-21): on
+          the `/auth/*` escort gate it also replaces `bff_bearer_expired` and
+          `bff_bearer_invalid`, which are retired; `bff_bearer_realm_mismatch`
+          and `bff_bearer_invalid_tenant` are unchanged.
         - `platform_bearer_required` — a bearer is present but it is not a
           platform token (e.g. a user JWT sent in `Authorization`; the
           person's token goes in `X-User-Token`).
@@ -553,8 +583,29 @@ components:
         user_id: { type: string, format: uuid }
         verification_id: { type: string, format: uuid }
 
+    TenantCodeTaken:
+      type: object
+      description: |
+        `409 tenant_code_taken` (ADR-128 C1, W3). The code is already used on
+        this platform by some organization, a deleted one included. Nothing is
+        created or written. `suggestion` is the next free code (`globex-2`),
+        offered for the caller to use or edit; the server never changes an
+        explicit choice by itself, because a code is permanent. Like every
+        error, it is nested under the top-level `"error"` key on the wire.
+      required: [code, message, suggestion]
+      properties:
+        code: { type: string, enum: [tenant_code_taken] }
+        message: { type: string }
+        suggestion:
+          type: string
+          description: The next free code on this platform; it passes the code grammar.
+
     TenantMembership:
       type: object
+      description: |
+        One organization in a sign-in response. It carries no `tenant_code`
+        on purpose (ADR-128 D1): the list is sent before the second factor is
+        answered. `GET /me` has the code afterwards.
       required: [tenant_id, display_name, role, mfa_required]
       properties:
         tenant_id: { type: string, format: uuid }
@@ -826,12 +877,16 @@ components:
             **Load-bearing for a USERNAME login.** Usernames are unique per
             TENANT, not per realm (`alice` in two orgs is routinely two
             people), so a username alone does not identify a principal. The
-            tenant is resolved as: this field if present, else the tenant
-            derived from the request's subdomain / `Origin`. **Explicit wins**,
-            including when the two disagree — a partner BFF is server-side and
-            its Origin is its own, not the end user's org, so an Origin-wins
-            rule would make BFF-fronted username login unimplementable without
-            one host per org.
+            organization is named, in this order (ADR-128 D2): (1) this field
+            if present; (2) `tenant_code`; (3) the organization bound to the
+            request's host (subdomain / `Origin`). **Explicit wins**, including
+            when they disagree, and a code beats the host even when the code is
+            unknown — a partner BFF is server-side and its Origin is its own,
+            not the end user's org, so an Origin-wins rule would make
+            BFF-fronted username login unimplementable without one host per org.
+            Sending both this field and `tenant_code` is
+            `400 ambiguous_tenant`, even when they name the same organization;
+            an empty string counts as absent.
 
             This is a hint about WHERE TO LOOK, never about who the caller is:
             the resolved user's own `tenant_id` governs everything downstream,
@@ -840,16 +895,37 @@ components:
             anchored in another organization is `403 passkey_wrong_org`
             (ADR-126 D1.7).
 
-            Neither source yielding a tenant on a username login is
-            `400 tenant_required` — a NAMED code, not a generic credential
+            None of the three yielding a tenant on a username login is
+            `400 tenant_required` (its message mentions `tenant_code`) — a NAMED code, not a generic credential
             failure, because it is a caller-integration mistake rather than a
             wrong password and the two must not look alike in your logs. It
             leaks nothing: it is answerable before any identifier lookup runs.
+        tenant_code:
+          type: string
+          description: |
+            Another way to say which organization, for people who type it
+            (ADR-128). The organization's **company code**, trimmed and
+            case-folded. Send this OR `tenant_id`, never both
+            (`400 ambiguous_tenant`). An unknown code is
+            `401 invalid_credentials`, exactly like an unknown username: same
+            status, body and path, and no password hash is computed. A code that
+            is malformed, or belongs to a suspended or deleted organization, is
+            an unknown code. A code never falls back to the request's host.
+            `grant_type=password` only; on any other grant it is
+            `400 tenant_code_password_only`. With an email or phone identifier
+            the contact is looked up inside that organization only. It says
+            where to look, never who the caller is.
       example:
         grant_type: password
         identifier: alice
         tenant_id: 018f0c9f-2c1f-7c6c-9a0b-3a8b1d4c2f00
         presented: correct-horse-battery-staple
+      x-examples:
+        by_company_code:
+          grant_type: password
+          identifier: sam
+          tenant_code: globex
+          presented: correct-horse-battery-staple
 
     LoginRequestPasskey:
       type: object
@@ -946,9 +1022,16 @@ components:
             against the realm's user lookup. Failure → `invalid_credentials`
             (no enumeration). A service account's handle is refused
             `400 login_grant_removed` on `/auth/login`; use `POST /auth/token`.
+            The sign-in proves the contact the code was SENT to. When that is
+            this identifier, it reaches every active membership holding it
+            proven; when the code went to another contact of the same person, it
+            reaches that one membership only.
         presented:
           type: string
-          description: The OTP value (the code delivered to the subject).
+          description: |
+            The OTP value (the code delivered to the subject). Refused
+            (`invalid_credentials`) when the contact it was sent to is no longer
+            a proven contact of the person.
         tenant_id:
           type: string
           format: uuid
@@ -2853,6 +2936,13 @@ components:
       properties:
         platform_id: { type: string, format: uuid }
         admin_tenant_id: { type: string, format: uuid }
+        admin_tenant_code:
+          type: string
+          description: |
+            The company code of the platform's own team (ADR-128 C5, R10): the
+            platform's address (`slug`) when that is free and does not look
+            like a UUID, else the next suggestion. The team signs in to
+            RealmID's console with this code. Permanent.
         domain: { type: string }
         slug: { type: string }
         hosted_login_domain:
@@ -2885,6 +2975,10 @@ components:
         id: { type: string, format: uuid }
         realm_id: { type: string, format: uuid }
         display_name: { type: string }
+        tenant_code:
+          type: string
+          readOnly: true
+          description: The company code. Permanent. Absent when the organization has none yet.
         status: { type: string, enum: [active, suspended, deactivated] }
         config:
           $ref: '#/components/schemas/TenantConfig'
@@ -3440,6 +3534,11 @@ components:
             rather than opts out, since no realm holds any
             `user_credentials` rows as of this knob's introduction (A-M11,
             2026-09-21).
+
+            ADR-128: turning it off means members added with only a username
+            (`POST /tenants/{id}/users`) can no longer sign in, because they have
+            no other way in. No warning is raised. For a platform's own team the
+            BASE realm's setting is the one that counts (R10).
         password_policy:
           type: object
           description: |
@@ -3466,6 +3565,12 @@ components:
                 `must_change` one may still be replaced at sign-in. The knob
                 governs what may be CREATED. Today only a verified EMAIL
                 counts; a phone does not, until SMS delivery ships (ADR-111 D-a).
+
+                ADR-128 U8: it also refuses `POST /tenants/{id}/users` (a member
+                with only a username) with `409 verified_email_required`. Turning
+                it on later locks nobody out, but an administrator can then no
+                longer set a new one-time password for members who have no
+                verified email.
         contacts:
           type: object
           description: |
@@ -4153,6 +4258,14 @@ components:
         id: { type: string, format: uuid }
         email: { type: string }
         phone: { type: string }
+        username:
+          type: string
+          readOnly: true
+          description: |
+            The member's username in this organization (ADR-128 D12), so a member
+            added with only a username does not show as a bare name. Absent when
+            the member has none. `email` and `phone` are absent for a member
+            with no contact.
         display_name: { type: string }
         role: { type: string, enum: [owner, admin, member, viewer] }
         status: { type: string, enum: [active, suspended, invited, deactivated] }
@@ -4288,6 +4401,11 @@ components:
         state: { type: string, enum: [pending, active, rejected, revoked] }
         created_at: { type: integer, format: int64 }
         expires_at: { type: integer, format: int64 }
+        preseed:
+          type: boolean
+          description: |
+            True for a login that came from a bulk import. An administrator cannot approve it
+            (`409 preseed_needs_sign_in`); the person's own sign-in does.
         contact_kind:
           type: string
           enum: [email, phone, username]
@@ -4658,6 +4776,44 @@ components:
         items:
           type: array
           items: { $ref: '#/components/schemas/SearchHit' }
+
+    MeSearchItem:
+      type: object
+      description: |
+        One result of `GET /me/search` (ADR-048 § Amendment 2026-12-21; released
+        in v0.161.0). `slug` is on platforms only; `tenant_code`,
+        `platform_id`, `platform_display_name` and `via` on organizations
+        only (`tenant_code` absent when the organization has none).
+      required: [kind, id, display_name]
+      properties:
+        kind: { type: string, enum: [platform, organization] }
+        id:
+          type: string
+          format: uuid
+          description: The realm id for a platform, the tenant id for an organization.
+        display_name:
+          type: string
+          description: A platform's admin-tenant display name (its slug when empty); an organization's display name.
+        slug: { type: string, description: 'Platforms only: the realm slug.' }
+        tenant_code: { type: string, description: 'Organizations only: the company code (ADR-128).' }
+        platform_id: { type: string, format: uuid, description: 'Organizations only: the realm it lives in.' }
+        platform_display_name: { type: string, description: 'Organizations only.' }
+        via:
+          type: string
+          enum: [platform, membership]
+          description: |
+            Organizations only. `platform`: opened by switching into the
+            platform's admin tenant. `membership`: opened by switching into
+            the organization.
+
+    MeSearchResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 25
+          items: { $ref: '#/components/schemas/MeSearchItem' }
 
     APIKeyListItem:
       type: object
@@ -5467,7 +5623,11 @@ components:
 
   responses:
     Unauthorized:
-      description: 401 unauthorized
+      description: |
+        401. `invalid_bearer` when the `Authorization` platform token was
+        presented and refused, `unauthorized` when it is absent, or the code
+        the operation names (`platform_bearer_required`,
+        `x_user_token_invalid`, …). See the `Error` schema.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
@@ -5608,6 +5768,19 @@ paths:
             session and surfaced in GET /auth/sessions (ADR-062). Control
             characters are stripped and the value is capped at 120 chars.
             Only the user grants record it.
+        - in: header
+          name: X-On-Behalf-Of-IP
+          required: false
+          schema: { type: string }
+          description: |
+            The end user's IP address as the caller saw it (ADR-128 D11 A1-A3).
+            Sent by a BFF or a partner's server, so the per-address limit and
+            the sign-in history see the person and not the server. Honoured only
+            from a verified platform-class bearer, and only when it is a
+            parseable IPv4 or IPv6 address: anything else is ignored and the
+            address the issuer saw is used. IPv4 is limited per address, IPv6 per
+            `/64` prefix (what one customer line gets); the history still stores
+            the full address.
       requestBody:
         required: true
         content:
@@ -5638,7 +5811,14 @@ paths:
             for `grant_type=password`: no credential store, or the realm's
             `password_login_enabled` is off)
             | tenant_required (`grant_type=password` with a username and no
-            tenant from `tenant_id` or the request's host; ADR-104 D2)
+            tenant from `tenant_id`, `tenant_code` or the request's host;
+            ADR-104 D2, ADR-128 D2)
+            | ambiguous_tenant (`grant_type=password` with both `tenant_id` and
+            `tenant_code` non-empty, even when they name the same
+            organization; nothing is looked up or counted; ADR-128 S1)
+            | tenant_code_password_only (`tenant_code` sent with any other
+            `grant_type`; decided by `grant_type` alone, so it reveals nothing;
+            ADR-128 S7)
             | password_too_short | password_too_long | password_unchanged
             (`new_password` failed input validation; ADR-104 R14)
             | password_change_not_required (`new_password` sent for a
@@ -5664,7 +5844,14 @@ paths:
             | invalid_audience (id-token `aud` not registered;
             `provider_token` / `google`)
             | invalid_credentials (bad password / OTP; for `grant_type=passkey`
-            EVERY assertion failure, so a probe learns nothing).
+            EVERY assertion failure, so a probe learns nothing; for
+            `grant_type=password` also an unknown username, an unknown
+            `tenant_code` and a suspended or deleted organization's code, all
+            with one body, ADR-128 S4-S5).
+
+            **Every refused password sign-in takes the same minimum time**
+            (ADR-128 D13), so a slow answer shows nothing about whether a name
+            or an organization exists. A successful sign-in is never delayed.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5672,7 +5859,17 @@ paths:
           description: |
             user_not_invited (known user, no membership in the resolved
             realm) | signup_domain_not_allowed | user_suspended |
-            no_permissions_in_org | password_must_change | tenant_disabled.
+            no_permissions_in_org | password_must_change | tenant_disabled |
+            one_time_password_expired.
+
+            `one_time_password_expired` is ADR-128 U16 / R11: a password an
+            administrator set, and the person never replaced, stops working
+            7 days after it was set. The right password then answers
+            `403 one_time_password_expired` ("This one-time password has
+            expired. Ask your administrator for a new one."), with or without
+            `new_password`. A wrong password still answers `401`, so a guesser
+            learns nothing. It is not counted as a failure and waits the
+            minimum time. Covers every admin-set password.
 
             `tenant_disabled` is returned when an explicit `tenant_id` names an
             organisation that is suspended or deactivated. Nothing is ended:
@@ -5742,10 +5939,24 @@ paths:
               schema: { $ref: '#/components/schemas/PreconditionFirstLoginPending' }
         '429':
           description: |
-            login_throttled — `grant_type=password` only: the per-identifier
-            fail counter (keyed on realm + identifier as supplied, consulted
-            before any lookup) is locked. A correct password, and a valid
-            `new_password`, are refused alike and nothing changes.
+            login_throttled — `grant_type=password` only: the failed-password
+            counter is locked (ADR-128 D5). The counter belongs to the USER:
+            one count for all of a person's names (username, email, phone, in
+            any way the organization was named) **in one organization**, so ten
+            wrong passwords lock that person in that organization for 15
+            minutes and not in their other organizations. A name that matches
+            nobody gets a stand-in count that behaves the same way. The lock
+            is checked after the user is found and before any password is
+            hashed. A correct password, and a valid `new_password`, are
+            refused alike and nothing changes. It stops password sign-in only.
+
+            rate_limited — the per-address limit, and ADR-128 T7: at most 40
+            password sign-ins are in progress on an instance at once and at
+            most 20 for one platform; with none free the answer is at once
+            `429 rate_limited` with `Retry-After: 1`, the same status, code and
+            `Retry-After` as the per-address limit. It is decided before any organization or name is
+            looked up, so it reveals nothing about a name. A correct password
+            can get it during a flood and has to be sent again.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -5887,6 +6098,10 @@ paths:
             platform_key_not_a_user_key (`user_api_key` grant given an `rk_`
             platform key, R24; checked before any lookup)
             | bad_grant_type | missing_api_key | missing_subject_token
+            | tenant_code_password_only (a `tenant_code` in the body of any
+            grant here; the company code names the organization of a
+            `grant_type=password` sign-in only, ADR-128 S7; decided by
+            `grant_type` alone)
             | missing_install_pass (`integration_installation` without a pass
             in `X-User-Token`)
             | missing_tenant_id (refresh subject is a multi-tenant user and
@@ -6208,6 +6423,12 @@ paths:
                 properties:
                   tenant_id: { type: string, format: uuid }
                   tenant_display_name: { type: string }
+                  tenant_code:
+                    type: string
+                    description: |
+                      The organization's company code (ADR-128 D1), so the person
+                      about to choose a username knows what to type next time.
+                      Absent when the organization has none yet.
                   expires_at: { type: string, format: date-time }
         '400':
           description: |
@@ -6682,6 +6903,20 @@ paths:
         are kept. When the row also holds a passkey, a fresh MFA proof is
         required first (`412 mfa_required` with a challenge).
 
+        **After an admin reset or a recovery-code redeem** the person has no
+        usable factor left, so no stored proof can be asked for (ADR-077 AF-077.5).
+        Instead the session needs its own proof of the second step inside the
+        window (the session that redeemed the code has one) or an interactive
+        sign-in within 5 minutes: a code (also one an owner issued for the
+        person), a provider, a password, a passkey or organization single
+        sign-on all count, and a token refresh or an organization switch
+        neither freshens an old session nor ages a new one. A session approved
+        from another device, a bot's session and a session a key was exchanged
+        for never count. Otherwise `409 passkey_needs_fresh_sign_in` (the
+        documented "sign in again, then retry" answer; the message says
+        "sign in again to set up an authenticator"). Someone who still has a
+        factor is asked for it as above, or gets `already_enrolled`.
+
         **Actor (R77, R84, R61).** This is a front door (`x-realmid-no-actor`)
         for FIRST LOGIN ONLY: the platform token alone passes only while the
         session is still in the "must enrol MFA" state from login, before any
@@ -6744,7 +6979,7 @@ paths:
         '403':
           description: not_a_member / user_suspended / login_confined_to_tenant (ADR-099 AF-099.6)
         '409':
-          description: already_enrolled — reset before re-enrolling
+          description: already_enrolled — reset before re-enrolling | passkey_needs_fresh_sign_in — the account has no usable factor and the session is neither a sign-in from the last 5 minutes nor holds its own proof of the second step; sign in again, then retry (ADR-077 AF-077.5)
         '503': { $ref: '#/components/responses/StoreUnavailable' }
 
   /auth/mfa:
@@ -6774,10 +7009,27 @@ paths:
         Step-up: the caller MUST present a currently valid TOTP `code` in
         the body, so a stolen access token alone cannot disable MFA on the
         victim. On success the enrollment is reset, `totp` is pruned from
-        `users.mfa_methods` (`otp` entries are preserved), and every
-        session's MFA-freshness anchor for this user is cleared — the next
-        MFA-protected operation gets `412 mfa_required` and forces
-        re-enrollment.
+        `users.mfa_methods` (`otp` entries are preserved), and this
+        tenant's proof of the second step is cleared from every session of the
+        person in the realm; proofs for other tenants stay (ADR-077 AF-077.6).
+        No session is ended. A session whose sign-in is at or before this call and
+        which has no second-step proof for this tenant at or after it gets no token
+        for this tenant, and cannot set up an authenticator or a passkey, until it
+        passes the second step again (ADR-077 AF-077.4); a session that signed in
+        with a passkey that still exists carries on. A member with a phone-code
+        method gets `mfa_required`. The session making the call carries on.
+        **Older access tokens (owner ruling 2026-12-18; ADR-077 AF-077.4).** The call
+        also stops, within about 5 seconds, every access token issued for THIS
+        organization to the person's OTHER sessions before it (they get `401`, and the
+        app renews by itself or asks to sign in again); tokens for other organizations
+        are untouched. The calling session is spared: its current token keeps working. A
+        partner that verifies tokens offline keeps accepting an old token until it
+        expires. No session is ended and API keys are not stopped.
+        The rows, the mark and the proof clear come BEFORE the factor is deleted: if
+        any of them cannot be done the answer is a retryable `503` and the factor
+        stays as it was.
+        Where a policy requires MFA, the next call that needs it asks for a new
+        enrollment.
 
         Returns 200 (not 204) per the ADR-069 uniform-200 envelope so the
         `{status}` body survives.
@@ -6943,6 +7195,27 @@ paths:
         login drives ADR-061 enrollment (regenerating the code set). Rate-limited
         on the same counter as TOTP. Closes review gap I-02 (recovery codes were
         generated but redeemed nothing).
+
+        **Older access tokens (owner ruling 2026-12-18; ADR-077 AF-077.4).** A redeem also stops,
+        within about 5 seconds, every access token issued for THIS organization to the person's
+        OTHER sessions before it (`401`; the app renews by itself or asks to sign in again),
+        whether or not the member has an authenticator (a member of a passkey and recovery codes
+        is cut too). The same member's other sessions also get no token for this organization until
+        the person signs in again, also when he has only a passkey and the platform asks for no second
+        step; a sign-in made after the redeem is not held. Tokens for other organizations are untouched, the redeeming session is
+        spared, no session is ended and API keys are not stopped.
+
+        Every OTHER session of the person in the realm loses its proof of the
+        second step for this tenant; the redeeming session keeps the one it just
+        gave (ADR-077 AF-077.6). Proofs for other tenants stay. No session is
+        ended, but a session whose sign-in is at or before the redeem and which
+        has no second-step proof at or after it gets no token for this tenant
+        until it passes the second step again, and cannot set up an authenticator
+        (ADR-077 AF-077.4; it signs in again). The redeem also stops, within about
+        5 seconds, every access token issued for this tenant to the person's OTHER
+        sessions before it (`401`; the app renews or signs in again); the redeeming
+        session is spared, so the tokens this answer mints work. Other tenants and API
+        keys are untouched.
 
         **Passkeys (ADR-126 D4, ruled O-8; NOT BUILT).** Clearing the
         enrollment also DELETES every passkey registered from the challenged
@@ -7918,9 +8191,17 @@ paths:
         sign-in that mints in the same call (OTP, device, API key) discards its
         row when refused, so there the user signs in again. Unlike the `412` body,
         which falls back to the unfiltered list, a failure reading the mint
-        ledger answers `503` (or `500`), never a shorter or unfiltered list. A
-        normal signed-in caller's list is unchanged and still includes every
-        live session.
+        ledger answers `503` (or `500`), never a shorter or unfiltered list.
+
+        **A normal signed-in caller's list covers only the organizations this
+        sign-in itself can open** (owner, 2026-12-18): a session is listed when the
+        membership it is anchored on is one this sign-in reaches through its own
+        provider account or code (and its confinement). A sign-in by password,
+        passkey or device lists the sessions of its own membership; a code or
+        provider sign-in lists only those of memberships that sign-in proved. The session-limit revocation token is the one
+        exception: it keeps the list described above, because narrowing it could
+        leave a person with nothing to end. **Sign out everywhere**
+        (`DELETE /auth/sessions`) is deliberately not narrowed.
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: query
@@ -7946,7 +8227,13 @@ paths:
         - $ref: '#/components/parameters/XUserToken'
       x-realmid-human-only: true
       summary: Revoke every session for this user
-      description: Access-token only — revocation tokens may not call this.
+      description: |
+        Access-token only — revocation tokens may not call this.
+
+        **Sign out everywhere stays as wide as before, on purpose** (owner,
+        2026-12-18): it ends the sessions of every membership the identity holds
+        in the realm, from any sign-in, so that a person whose laptop was stolen
+        can end everything. It signs sessions out and never opens one. The same holds for `POST /auth/logout` with `all=true`.
       responses:
         '200':
           description: OK
@@ -7963,6 +8250,12 @@ paths:
           ActorToken: []
       x-realmid-human-only: true
       summary: Revoke one session
+      description: |
+        Ends one session of the caller, when the membership it is anchored on is
+        one this sign-in itself can open (the same set `GET /auth/sessions`
+        lists; owner, 2026-12-18). Any other session answers `403 forbidden`
+        ("session not yours"). With the session-limit revocation token, exactly
+        the sessions that token's list shows may be ended.
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: path
@@ -8267,6 +8560,20 @@ paths:
 
         Reserved slugs (`console`, `app`, `auth`, `api`, `www`, `status`,
         `admin`) return `409 reserved_slug`.
+
+        A caller with no email and no phone at all (a member added with only a
+        username, ADR-128 D12) cannot create a platform: `409
+        owner_contact_unproven`, checked before anything is written
+        (ADR-129 unit 1).
+
+        **Which sign-ins can create a platform (ADR-099 § Amendment 2026-12-18).** Only a person signed
+        in at the BASE realm whose session proved an email or phone: a provider sign-in (Google,
+        Microsoft, Apple, Facebook, Firebase), accepted by the same realm or organization setting, that asserted
+        that exact address or number as verified, or a code sent to it. A username-password
+        or passkey sign-in, and a device sign-in or command line approved from one of those, proves no contact and answers
+        `409 owner_contact_unproven`; the person signs in with a provider or a code and tries again. Only
+        the contacts the session proved are copied to the new owner. A person signed in to a PARTNER
+        realm answers `403 forbidden`, before anything is written.
       requestBody:
         required: true
         content:
@@ -8511,6 +8818,21 @@ paths:
           if supplied it must MATCH the seated owner (`owner_already_set`
           otherwise) — reconcile never re-seats ownership.
         - **`created_at`** preserves the source "org since" age.
+
+        **Company code (ADR-128 D6).** Every new organization gets a code.
+        `tenant_code` is optional: without it the server suggests one from
+        `display_name` and returns it on the `Tenant`, so existing callers keep
+        working and start receiving a `tenant_code`. With it, an invalid code is
+        `400 invalid_tenant_code`; a code already used on this platform by any
+        organization, a deleted one included, is `409 tenant_code_taken` with a
+        `suggestion`, and nothing is created. The server never changes an
+        explicit choice by itself, because a code is permanent. On RECONCILE
+        the code is compared, never written, like `signup_mode`: the same value
+        or none is fine, anything else is
+        `409 tenant_code_immutable_on_reconcile`, and an organization with no
+        code does not get one this way (use `PUT /tenants/{id}/code`). A failed
+        create leaves nothing behind, so it cannot use up a code. Codes are
+        unique within one platform only.
       requestBody:
         required: true
         content:
@@ -8527,6 +8849,14 @@ paths:
                     mint UUIDv7. Present + exists in this realm ⇒ reconcile;
                     present + exists in another realm ⇒ `cross_realm_tenant_id`.
                 display_name: { type: string }
+                tenant_code:
+                  type: string
+                  description: |
+                    Optional company code (ADR-128 D6): 1 to 63 characters, letters,
+                    digits, `-`, `_` and `.`, starting and ending with a letter or
+                    digit, and not shaped like a UUID. Upper case is folded. Absent ⇒ the server
+                    suggests one from `display_name` (D7). Permanent, and never
+                    reused on this platform. On reconcile see the 409 below.
                 signup_mode:
                   type: string
                   enum: [closed, allowlist, open]
@@ -8565,7 +8895,9 @@ paths:
             `cross_tenant_owner_id` (owner.user_id exists in another tenant) |
             `owner_already_set` (a different owner is already seated) |
             `invalid_signup_mode` (not closed|allowlist|open, or `open` on a
-            non-base-admin tenant)
+            non-base-admin tenant) |
+            `invalid_tenant_code` (`tenant_code` fails the grammar or is shaped
+            like a UUID; ADR-128 C1)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -8589,6 +8921,15 @@ paths:
             a `signup_mode` that differs from the tenant's current one. Nothing
             is written. Use `PATCH /tenants/{id}/config`; the same value is a
             no-op, so repeated imports stay idempotent.
+
+            `tenant_code_taken` (ADR-128 C1) — the code is already used on this
+            platform, by any organization including a deleted one. Nothing is
+            created. The body carries `suggestion`, the next free code (see
+            `TenantCodeTaken`). It is never reported as `cross_realm_tenant_id`.
+
+            `tenant_code_immutable_on_reconcile` (ADR-128 C3) — a BYO-`id`
+            reconcile supplied a `tenant_code` that differs from the
+            organization's, or the organization has none. Nothing is written.
 
             `single_tenant_membership` — the realm sets
             `single_tenant_membership` (ADR-092 D4) and the inline `owner`'s
@@ -8791,6 +9132,8 @@ paths:
           description: |-
             `too_many_active_keys` — the per-user active quota is full.
 
+            `passkey_needs_fresh_sign_in` — an authenticator reset since this sign-in (or since this access token was issued) took away the second step it claims; sign in again, then retry. A key opens the organization for good and skips the second step, so a session the reset holds out cannot make or change one (ADR-084 amendment 2026-12-18).
+
             `idempotency_in_progress` (G11) — a request with the same `Idempotency-Key`
             is still running; retry after it finishes.
           content:
@@ -8976,7 +9319,8 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: '`user_api_key_revoked`'
+          description: |
+            `user_api_key_revoked`, or `passkey_needs_fresh_sign_in` — an authenticator reset since this sign-in (or since this access token was issued) took away the second step it claims; sign in again, then retry. A key opens the organization for good and skips the second step, so a session the reset holds out cannot make or change one (ADR-084 amendment 2026-12-18).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -9299,6 +9643,14 @@ paths:
         - BearerPlatformToken: []
           ActorToken: []
       summary: Update the platform realm's config (allowlisted keys only)
+      description: |
+        **Two settings now affect members added with only a username (ADR-128
+        D12).** Turning `password_login_enabled` off means such members, who
+        have no other way in, can no longer sign in, and no warning is raised.
+        Turning `password_policy.require_verified_email` on later locks nobody
+        out, but an administrator can then no longer set a new one-time password
+        for these members, because that setting refuses a password for a member
+        with no verified email.
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: path
@@ -12025,6 +12377,12 @@ paths:
       parameters:
         - $ref: '#/components/parameters/XUserToken'
       summary: Rename or change status
+      description: |
+        Does not accept `tenant_code`: renaming the organization leaves its
+        company code alone, and no route changes or clears a code (ADR-128 R2,
+        W5). A `tenant_code` in this body is discarded and named in the
+        ignored-field `Warning`. To set a code that an existing organization
+        lacks, use `PUT /tenants/{id}/code`.
       requestBody:
         required: true
         content:
@@ -12050,6 +12408,94 @@ paths:
       responses:
         '200':
           description: OK
+
+  /tenants/{id}/code:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string, format: uuid }
+    put:
+      tags: [Tenants]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+      summary: Set an organization's company code, once (ADR-128 D8)
+      description: |
+        Sets the company code of an organization that has none (R7): one that
+        existed before codes did, or was created in the minutes between the
+        migration and the new version. The code is permanent afterwards, like a
+        GCP project ID, and is never reused on this platform, deleted
+        organizations included (R2, R3, R4).
+
+        **Who (W1):** the organization's owner or the platform owner, through the
+        same gate as renaming the organization. No new permission. A platform
+        token alone is not enough: the call needs a signed-in person.
+
+        **Checks, in this order (W2):** permission; the organization exists;
+        it is not deleted (`409 tenant_deleted`); the code's grammar
+        (`400 invalid_tenant_code`); the organization already has a code; the
+        code is taken. The fifth comes before the sixth, so an organization that
+        has its code cannot probe for others.
+
+        The caller is a signed-in person with the right to maintain the
+        organization (an owner), or an UNCAPPED user API key of such an owner (a key
+        with a permissions cap is refused `403`, ADR-100).
+
+        The same value again is `200` and writes nothing (W3). A different value
+        is `409 tenant_code_immutable`. A code used by another organization is
+        `409 tenant_code_taken` with a `suggestion`. Two people setting a code at
+        once: one wins, the other gets `409 tenant_code_immutable` (the write is
+        conditional on the code being unset and the organization not deleted).
+        Audit: `tenant.code_set` with `{tenant_code}`.
+
+        There is deliberately no call that suggests a code or asks whether one
+        exists: it would be a free, repeatable way to enumerate codes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_code]
+              properties:
+                tenant_code:
+                  type: string
+                  description: |
+                    1 to 63 characters, letters, digits, `-`, `_` and `.`, starting
+                    and ending with a letter or digit, and not shaped like a UUID.
+                    Trimmed; upper case is folded.
+      responses:
+        '200':
+          description: The organization, with its `tenant_code`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tenant' }
+        '400':
+          description: |
+            `invalid_tenant_code` (fails the grammar, or shaped like a UUID) |
+            `bad_json`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/PermissionCapExceeded' }
+        '404':
+          description: tenant_not_found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `tenant_deleted` | `tenant_code_immutable` (the organization has a
+            different code, or another request set one first) |
+            `tenant_code_taken` (used on this platform; the body carries
+            `suggestion`, see `TenantCodeTaken`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503': { $ref: '#/components/responses/StoreUnavailable' }
 
   /tenants/{id}/config:
     patch:
@@ -12115,8 +12561,12 @@ paths:
             pointer is the one write that must not follow one: a member with
             `users:manage` can write a contact at an unclaimed address and have
             it resolve to their own row. Name the recipient with `owner_user_id`
-            (which names a row, not an address, and is unaffected), or have the
-            holder verify the address first. Provisioning a NEW row on the
+            (which names a row, not an address), or have the
+            holder verify the address first. `owner_user_id` naming a member
+            with no email and no phone at all (one added with only a username,
+            ADR-128 D12) is the same `400 recipient_contact_unproven`
+            (ADR-129 unit 1); add an email or phone to that member first.
+            Provisioning a NEW row on the
             parent path is unchanged — at an address nobody holds there is no
             identity to confuse. |
             recipient_not_human — the recipient is not a person (a
@@ -12152,7 +12602,15 @@ paths:
         resolves one). Each row carries the outcome (`success` / `invalid_token`
         / `not_invited` / `suspended` / `error` — the CHECK-pinned vocabulary;
         finer error classes collapse), the login identifier, the method, and a
-        timestamp. Gated on the ADR-074 realm permission `audit:read` (owner is
+        timestamp. On a failed attempt `identifier` holds what was typed only
+        when it led to a person, or is shaped like an email (one `@`, text
+        before it, a domain with a dot and a letters-only ending) or a phone
+        number. Anything else (a mistyped username, a password pasted into the
+        name box) is stored as the fixed text `[something else was typed]`.
+        Example: a failed password sign-in with the name `sam` that matched
+        nobody shows the marker; the same attempt with `sam@example.com` shows
+        the address. A failed code sign-in also shows the marker for a correct
+        username, because only the password path records that a name matched. Gated on the ADR-074 realm permission `audit:read` (owner is
         implicit-all); keyed off the login's realm so a platform owner sees only
         their own end-users' attempts (ADR-067). `?limit` (default 100, max
         1000).
@@ -12286,6 +12744,151 @@ paths:
 
         '400': { $ref: '#/components/responses/InvalidPageParams' }
         '403': { $ref: '#/components/responses/PermissionCapExceeded' }
+    post:
+      x-realmid-human-only: true
+      tags: [Tenants]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      summary: Add a member with only a username and a one-time password (ADR-128 D12)
+      description: |
+        For a person with no email and no phone: a warehouse worker whose
+        administrator types `lee`, picks a role, and reads the one-time password
+        off the screen once. Lee signs in with the company code, `lee` and that
+        password (`403 password_must_change`, then resend with `new_password`).
+
+        **Who (U1):** `users:manage` in this organization, held by a signed-in
+        PERSON. The owner always has it, and so does the seeded `admin` role. An
+        API key answers `403 not_available_to_api_keys`, a platform token with no
+        actor `403 actor_required`, and a platform owner who is not a member is
+        refused (ADR-067).
+
+        **Role (U2):** absent means the default an invitation gets. `owner` is
+        refused, and such a member cannot be made owner later either until they
+        prove an email or a phone (ADR-129). Only the owner may grant a role that
+        confers authority; it goes through the same seating rule as invitations,
+        role changes, imports and service accounts.
+
+        **Username only (U3):** `email` or `phone` in the body is
+        `400 contact_not_accepted`; send an invitation instead. Bulk import is
+        unchanged: a row with only a username is still `missing_identifier`.
+
+        **The one-time password (U4):** the server makes it, 16 characters, and
+        returns it ONCE as `one_time_password` in the `201`. It is not logged, not
+        audited and not readable again. **This route does not take
+        `Idempotency-Key`, on purpose:** the stored answer of an idempotent
+        create is replayable for 24 hours, and a replay would hand out the
+        password again. If the answer is lost, a retry gets
+        `409 identifier_collision` and the administrator sets a new one-time
+        password with `PUT /tenants/{tid}/users/{uid}/credentials`
+        `{"generate_password": true}`.
+
+        **One transaction (U5):** the member (`active`, `joined_via=admin`), the
+        username (verified at creation, because the organization issues it), the
+        hash with `must_change`, the contact snapshot and the audit rows
+        (`user.create`, `user.username_set`, `user.password_set`) are written
+        together or not at all.
+
+        **Refusals, before anything is written:** `400 unknown_method` when
+        password sign-in is off (checked first; for a platform's own team it is
+        the BASE realm's setting that counts, U17), and
+        `409 verified_email_required` when the realm's
+        `password_policy.require_verified_email` is on (U8). A second factor
+        required by policy applies as for any password account: the member
+        chooses a password, then enrols an authenticator app or a passkey, since
+        a code sent to an empty address cannot work (U9).
+
+        **Expiry (U16):** the password stops working 7 days after it was set if
+        the member has not replaced it (`403 one_time_password_expired` at
+        sign-in). Guessing it meets the failed-password count (U13).
+
+        **No contact, no link to anyone (U10):** the member has no email or phone
+        claim in their access token and receives no security notices (there is
+        no address); the audit row is then the only record.
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username]
+              properties:
+                username:
+                  type: string
+                  description: |
+                    3-32 characters after folding, the same grammar as the
+                    username on `PUT /tenants/{tid}/users/{uid}/credentials`.
+                    Case-folded. Unique within the organization; a deactivated
+                    member's username is free again.
+                role:
+                  type: string
+                  description: |
+                    Optional. Absent ⇒ the invitation default. Any role a person
+                    may hold in this organization except `owner`.
+                display_name:
+                  type: string
+                  description: Optional. Defaults to the username.
+      responses:
+        '201':
+          description: |
+            Created. The `User` with one extra field, `one_time_password`,
+            shown once. (Flat, beside the user's own fields, like the
+            `one_time_password` of `PUT /tenants/{tid}/users/{uid}/credentials`.)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/User'
+                  - type: object
+                    required: [one_time_password]
+                    properties:
+                      one_time_password:
+                        type: string
+                        format: password
+                        description: |
+                          16 characters. **Shown once**; it appears nowhere else
+                          and is never logged. Valid for 7 days, then
+                          `403 one_time_password_expired`.
+        '400':
+          description: |
+            `unknown_method` (password sign-in is off; checked first) |
+            `contact_not_accepted` (`email` or `phone` sent; send an
+            invitation) | `invalid_username` | `owner_not_invitable` (the role is
+            `owner`; use ownership transfer) | `unknown_role` (not in the realm
+            catalog) | `role_disabled` | `role_not_assignable_to_kind` (not a role
+            a person may hold) | `bad_json`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: |
+            `actor_required` | `not_available_to_api_keys` | `forbidden`
+            (missing `users:manage`, a platform owner who is not a member,
+            another organization's admin, or a role with authority granted by
+            someone other than the owner).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: tenant_not_found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: |
+            `identifier_collision` (that username is taken in this org; nothing
+            is created) | `verified_email_required` (the realm requires a
+            verified email for password accounts; send an invitation).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503': { $ref: '#/components/responses/StoreUnavailable' }
   /tenants/{id}/users/import:
     post:
       tags: [Tenants]
@@ -12716,7 +13319,8 @@ paths:
         member. **No session is ended**, so the members' other organisations
         are unaffected. `suspended` is reversible (an admin can restore the
         member); `deactivated` is final from the organisation's side, as if the
-        member had left. There is no default: both fields are required.
+        member had left, and he stays out, also where the organisation has open sign-up or a
+        company-domain grant, until an admin invites him again. There is no default: both fields are required.
 
         Each id gets its own outcome in `results`; one refused id does not fail
         the call. The tenant owner cannot be bulk-suspended or deactivated and
@@ -13842,7 +14446,10 @@ paths:
             may approve a provider link on the owner's account; ADR-116 second
             amendment)
         '409':
-          description: verification already resolved / active slot taken
+          description: |
+            verification already resolved / active slot taken, or `preseed_needs_sign_in`: a pending login
+            that came from a bulk import (`preseed: true`) is approved by the person's own sign-in, never by
+            an administrator; it can still be rejected
 
   /tenants/{id}/contact-verifications/{cvId}/reject:
     post:
@@ -13890,6 +14497,12 @@ paths:
         other `uid` answers `403 forbidden`. Nobody enrolls MFA for another
         user; an admin unblocks a user with `DELETE .../mfa` (reset), after which
         the user enrolls themselves.
+
+        Same gate as `POST /auth/mfa/enroll` (ADR-077 AF-077.5): on an account
+        with no usable factor, a session that is not a sign-in from the last 5
+        minutes and holds no proof of its own second step answers `409
+        passkey_needs_fresh_sign_in` (sign in again, then retry); an account
+        with a passkey or a phone-code method answers `412 mfa_required`.
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: path
@@ -13905,6 +14518,10 @@ paths:
           description: OK
         '403':
           description: "`forbidden` — `uid` is not the caller."
+        '409':
+          description: "`already_enrolled`, or `passkey_needs_fresh_sign_in` — no usable factor and the session is not a sign-in from the last 5 minutes (sign in again, then retry; ADR-077 AF-077.5)."
+        '412':
+          description: "`mfa_required` — the account holds a passkey or a phone-code method and the session has no fresh proof of it."
 
   /tenants/{tenantId}/users/{uid}/mfa/confirm:
     post:
@@ -13966,11 +14583,56 @@ paths:
         direct parent** (ADR-077 §4 tier-2 break-glass, G-014 gate — never a
         grandparent; a reset never grants login). Emails the affected user for
         tamper-evidence (ADR-079), labelled by who reset it (self / admin /
-        parent), **unless the reset removed nothing** (no authenticator app
-        and no passkey): then no email is sent, and the audit rows are still
+        parent), **unless the reset removed, ended and revoked nothing** (no
+        authenticator app, no passkey, no session ended, no key revoked): then no email is sent, and the audit rows are still
         written (owner ruling 2026-12-06, 10-Q8). The OWNER's MFA is reset only by the owner, the direct
         parent's break-glass, or a realm M2M principal; an in-tenant
         `users:manage` holder still resets everyone else (ADR-077 §4 amendment).
+
+        The reset also removes `totp` from the member's `mfa_methods` (`otp`
+        stays), so the member can set up a new authenticator at once and is asked
+        to only where a policy requires MFA (ADR-077 AF-077.4).
+
+        Every session of the member in the realm that PASSED the second step for
+        THIS organization WITH THE AUTHENTICATOR (an app code, a recovery code or
+        a passkey) is ENDED, on every device, in the same transaction.
+        That includes a session that also works in another organization (owner
+        ruling 2026-12-18; ADR-077 AF-077.4, reversing ADR-126 O-7 for sessions).
+        Each stored proof records whether it came from a phone code alone; a proof
+        written before that recording is not marked and counts as an authenticator
+        proof (the safe reading). A session that passed by phone code, one held at the code step,
+        and one that never entered this organization are NOT ended. When the reset
+        removed an authenticator secret or a leftover `totp` entry, those sessions
+        get no token for this organization until they pass the second step again
+        (a session whose sign-in is at or before the reset and which has no
+        second-step proof at or after it; it cannot set up an authenticator or a
+        passkey either, `409 passkey_needs_fresh_sign_in`: sign in again). A
+        member with a phone-code method gets `mfa_required`; only a member with
+        nothing gets `mfa_registration_required`. Deleting passkeys alone ends the
+        passkey-proven sessions but holds no one out. Proofs for other
+        organizations stay. When the member's sessions cannot be resolved the
+        answer is `503 store_unavailable` and nothing was changed.
+
+        **API keys (owner ruling 2026-12-18; ADR-084 amendment).** Whenever the reset
+        writes that hold-out, the member's live user API keys for THIS organization
+        are REVOKED in the same transaction, and the sessions they opened end. A key
+        made after the reset works, keys of other organizations are untouched, and a
+        revoked key stays listed. `DELETE /auth/mfa` and the recovery-code redeem leave
+        keys alone. The audit entry carries `api_keys_revoked`. The email says keys
+        were revoked only when some were.
+
+        **Older access tokens (owner ruling 2026-12-18; ADR-077 AF-077.4).** Whenever the
+        reset removes an authenticator, a leftover `totp` entry or a passkey (also for a member
+        of a passkey and recovery codes, who gets no hold-out), every access token issued for THIS organization before
+        the reset stops working within about 5 seconds, also on a session that was not ended
+        (one that passed by phone code, or never passed the second step), so the old token
+        cannot transfer ownership, create a service account or change settings. The app
+        renews by itself or asks to sign in again. Tokens for the member's other
+        organizations are untouched. A token issued within the first second after the reset (a margin for a renewal
+        that raced the commit) is refused; one issued two seconds later works. A partner that verifies tokens offline keeps accepting
+        an old token until it expires. The cut applies in both org-session modes
+        (`concurrent` and `exclusive`). `DELETE /auth/mfa` and the recovery-code redeem do the same for the
+        person's OTHER sessions (their own entries).
 
         **Passkeys (ADR-126 D10, ruled O-7).** A reset also DELETES every
         passkey registered from the member's row in this organization (the same
@@ -13979,10 +14641,8 @@ paths:
         `passkey.admin_revoke` with `reason=mfa_reset`, and noticed
         `passkey_removed`. Without that a person who lost their passkey
         stays challenged for it after the reset, and an attacker's passkey stays
-        a valid factor. The reset does NOT revoke sessions: a deleted passkey's
-        sessions stop at their next token mint (the passkey can no longer be
-        loaded), and an access token already minted lives out its TTL. To end
-        them at once use the passkey-revoke route, which needs `users:manage` (ADR-126 P4).
+        a valid factor. The reset ends the sessions that passed the second step (see above), so a
+        deleted passkey's sessions end with it.
       parameters:
         - $ref: '#/components/parameters/XUserToken'
         - in: path
@@ -14005,6 +14665,7 @@ paths:
             factor with `DELETE /auth/mfa` and a current code (ADR-077 AF-077.1)
         '404':
           description: user_not_found — `uid` is not a member of this organization
+        '503': { $ref: '#/components/responses/StoreUnavailable' }
 
   # ---- ADR-047 §3: GET /me ----
   /me:
@@ -14096,6 +14757,10 @@ paths:
                             bearer was issued in (ADR-097 §E refuses a mint
                             across realms). Always present.
                         display_name: { type: string }
+                        tenant_code:
+                          type: string
+                          readOnly: true
+                          description: The company code. Permanent. Absent when the organization has none yet.
                         role: { type: string }
                         owner_user_id:
                           type: string
@@ -14157,7 +14822,12 @@ paths:
                             organizations, but `POST /auth/token` for it from
                             this session answers `403 login_confined_to_tenant`.
                             Render it as present but not switchable and offer
-                            "sign in again to switch". Orthogonal to
+                            "sign in again to switch". Also set on a membership or
+                            invitation this session can neither enter nor act on
+                            (`POST /me/memberships/{tenantId}/leave`, accept, decline and
+                            tenant choice answer `404` for it): its contact is not one this
+                            sign-in proved (a username-password or passkey sign-in, or a device sign-in
+                            approved from one, proves none), so it is shown but not offered. Orthogonal to
                             `pending_first_signin` and `invitation_pending`.
                             Absent means false.
                         passkey_second_factor_only:
@@ -14185,6 +14855,103 @@ paths:
 
   # ---- ADR-049 §A.7: domain CRUD ----
 
+  /me/search:
+    get:
+      tags: [Auth]
+      security:
+        - BearerPlatformToken: []
+          ActorToken: []
+      x-realmid-human-only: true
+      summary: Cmd K search over what the signed-in person can open (ADR-048 § Amendment 2026-12-21)
+      description: |
+        **Released in v0.161.0** (ADR-048 § Amendment 2026-12-21). Typeahead for
+        the console's Cmd K, for any signed-in person. The console uses it
+        for EVERYONE, RealmID staff included (owner 2026-12-21 10:03), and
+        stops calling `GET /admin/search` from Cmd K. Staff get the same
+        rules as everyone; for a base-realm staff owner that is every
+        base-realm organization (no platform's admin tenant), the platforms
+        whose admin tenant they hold a membership in and those platforms'
+        organizations (with `tenants:read`), never the base realm as a
+        platform. That is less than `GET /admin/search` returned them. `GET /admin/search` is
+        unchanged and stays staff only, for the SDKs' `admin.search`.
+
+        Returns only what the caller can open (owner 2026-12-21 10:12): the
+        person's memberships on the platform they are signed in to, the
+        platforms they run, and every organization inside a platform they run
+        when their role there includes `tenants:read`. This is WIDER than the
+        workspace switcher (which lists memberships only) and includes nothing
+        from other platforms the person merely belongs to. The memberships
+        read are the ones `GET /me` reports, always the session realm's.
+        A membership counts only
+        when it is active and carries none of `invitation_pending`,
+        `pending_first_signin`, `outside_session_confinement`:
+
+        - a **platform** when the caller holds such a membership in its
+          admin tenant (the base realm is never a platform result);
+        - an **organization** of that platform (`via: platform`) when that
+          membership's `permissions` include `tenants:read`; an admin tenant
+          is never an organization result;
+        - an **organization** the caller is an active member of
+          (`via: membership`), which wins when both apply.
+
+        Never returned: people, user rows or contacts; anything of a
+        platform where the caller holds no such membership, unless the
+        caller is a member of that organization; deleted tenants.
+
+        A platform matches on its display name or slug, an organization on
+        its display name; case-insensitive; `%`, `_` and a backslash in
+        `q` match themselves. Order: a prefix match before a substring
+        match, then platforms before organizations, then display name, then
+        id. No cursor. Human-only: a bare platform token is
+        `403 actor_required`, any API-key or service-account session
+        `403 not_available_to_api_keys`. A failed read is `503`, never a
+        partial list.
+      parameters:
+        - $ref: '#/components/parameters/XUserToken'
+        - in: query
+          name: q
+          required: false
+          description: |
+            Trimmed. Missing or blank answers 200 with no items (answered, not
+            refused, so the parameter is optional in the schema).
+          schema: { type: string }
+        - in: query
+          name: limit
+          description: |
+            Default 10. A value above 25 is clamped to 25, not refused; a value
+            that is not a whole number of at least 1 is `400 invalid_limit`.
+          schema: { type: integer, minimum: 1, default: 10 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeSearchResponse'
+        '400':
+          description: |
+            `invalid_limit`. This route takes no cursor, and its limit is
+            clamped at 25 (not 200 as on the paged lists); assert the code, not
+            the message.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401':
+          description: |
+            `invalid_bearer` (the platform token was refused) | `unauthorized`
+            (no bearer) | `platform_bearer_required` | `x_user_token_invalid`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: |
+            `actor_required` (no `X-User-Token`) | `not_available_to_api_keys`
+            (a user API key session, capped or uncapped, or a service-class key
+            session) | `user_suspended` | `tenant_disabled`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503': { $ref: '#/components/responses/StoreUnavailable' }
   /me/invitations/{tenantId}/accept:
     post:
       tags: [Auth]
@@ -14197,6 +14964,16 @@ paths:
         not a session in the target tenant — someone accepting an invitation
         has no session there yet. The target membership is proven to be the
         caller's by the same correlation the `/reject` sibling uses.
+
+        **Which sign-ins act on other organizations (ADR-099 § Amendment 2026-12-18).** Only a sign-in
+        whose method proves the contact: a code sent to that contact, or a provider sign-in (Google,
+        Microsoft, Apple, Facebook, Firebase), accepted by the same realm or organization setting, that asserted
+        that exact address or number as verified. A username-password or passkey
+        sign-in, and a device sign-in or command line approved from one of those, proves no contact and acts on its own
+        organization only; a device or command line approved from a provider or code session acts as that session does.
+        Any other target answers `404 membership_not_found`. The session must also
+        be allowed to enter the target organization. A provider sign-in made before the record of what the provider asserted existed
+        answers `403 sign_in_again` until the person signs in again with a provider that confirms the address, or with a code; a code session made before the record of its contact acts in its own organization only.
 
         The invitation moves to `status='accepted'` with a `responded_at` and
         the membership row becomes `active`.
@@ -14257,6 +15034,16 @@ paths:
         to be the caller's by the same verified-email correlation `/me` uses
         (ADR-093 D3); an unverified address cannot claim a membership.
 
+        **Which sign-ins act on other organizations (ADR-099 § Amendment 2026-12-18).** Only a sign-in
+        whose method proves the contact: a code sent to that contact, or a provider sign-in (Google,
+        Microsoft, Apple, Facebook, Firebase), accepted by the same realm or organization setting, that asserted
+        that exact address or number as verified. A username-password or passkey
+        sign-in, and a device sign-in or command line approved from one of those, proves no contact and acts on its own
+        organization only; a device or command line approved from a provider or code session acts as that session does.
+        Any other target answers `404 membership_not_found`. The session must also
+        be allowed to enter the target organization. A provider sign-in made before the record of what the provider asserted existed
+        answers `403 sign_in_again` until the person signs in again with a provider that confirms the address, or with a code; a code session made before the record of its contact acts in its own organization only.
+
         Records the outcome rather than deleting it: the invitation moves to
         `status='rejected'` with a `responded_at`, and the membership row it
         would have created is ended. Because the live-invite unique index is
@@ -14306,6 +15093,16 @@ paths:
         This is the recovery path out of a suspended membership, which is why
         it cannot require a session in the tenant being left: that would make
         the recovery require the very access it is recovering from.
+
+        **Which sign-ins act on other organizations (ADR-099 § Amendment 2026-12-18).** Only a sign-in
+        whose method proves the contact: a code sent to that contact, or a provider sign-in (Google,
+        Microsoft, Apple, Facebook, Firebase), accepted by the same realm or organization setting, that asserted
+        that exact address or number as verified. A username-password or passkey
+        sign-in, and a device sign-in or command line approved from one of those, proves no contact and acts on its own
+        organization only; a device or command line approved from a provider or code session acts as that session does.
+        Any other target answers `404 membership_not_found`. The session must also
+        be allowed to enter the target organization. A provider sign-in made before the record of what the provider asserted existed
+        answers `403 sign_in_again` until the person signs in again with a provider that confirms the address, or with a code; a code session made before the record of its contact acts in its own organization only.
 
         Reuses ADR-076's `leave_entirely` disposition — the membership is
         deactivated — rather than introducing a third verb for the same idea.
@@ -14456,6 +15253,15 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: |
+            `one_time_password_expired` (ADR-128 U16) — `current_password` is
+            right but is a password an administrator set that the person never
+            replaced, and it is more than 7 days old. Ask the administrator for
+            a new one-time password. A wrong `current_password` is still `401`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '409':
           description: |
             `verified_email_required` (spec `0.53.0`, ADR-111 P8) — the realm's
@@ -14542,8 +15348,24 @@ paths:
           application/json:
             schema:
               type: object
-              description: Send a username, a password, or both. Neither is a 400.
+              description: |
+                Send a username, a password, or both. Neither is a 400.
+                `generate_password: true` asks the server to make the password
+                (ADR-128 U12); sending it together with `password` is a 400.
               properties:
+                generate_password:
+                  type: boolean
+                  description: |
+                    ADR-128 U12. The server makes a one-time password of 16
+                    characters and returns it once as `one_time_password`, for a
+                    member who forgot theirs and has no contact to reset by. It is
+                    in this answer and nowhere else: not logged, not audited, not
+                    readable again, and this route does not accept
+                    `Idempotency-Key`. Same effect as `password`: it ends the
+                    member's sessions and requires a change, and it stops working
+                    7 days after it was set (U16). It does not clear a lock from
+                    failed guesses (U13). Sending `password` too is
+                    `400 bad_request`.
                 username:
                   type: string
                   description: |
@@ -14567,6 +15389,13 @@ paths:
                 type: object
                 properties:
                   status: { type: string, example: updated }
+                  one_time_password:
+                    type: string
+                    format: password
+                    description: |
+                      Present only when the request sent `generate_password: true`.
+                      **Shown once** (ADR-128 U12); show it to the administrator
+                      and never log it.
         '400':
           description: |
             `invalid_username`, `password_too_short`, `password_too_long`,
@@ -14821,6 +15650,27 @@ paths:
         evicts). A failed status write answers `503`/`500`; a retry walks the
         memberships still active and finishes the job.
 
+        **Which sign-ins act on other organizations (ADR-099 § Amendment 2026-12-18).** Only a sign-in
+        whose method proves the contact: a code sent to that contact, or a provider sign-in (Google,
+        Microsoft, Apple, Facebook, Firebase), accepted by the same realm or organization setting, that asserted
+        that exact address or number as verified. A username-password or passkey
+        sign-in, and a device sign-in or command line approved from one of those, proves no contact and acts on its own
+        organization only; a device or command line approved from a provider or code session acts as that session does.
+        Any other target answers `404 membership_not_found`. The session must also
+        be allowed to enter the target organization. A provider sign-in made before the record of what the provider asserted existed
+        answers `403 sign_in_again` until the person signs in again with a provider that confirms the address, or with a code; a code session made before the record of its contact acts in its own organization only.
+        **The choice may take two sign-ins** (owner, 2026-12-18). The other organizations are the person's
+        active organizations in the realm besides the chosen one, found through the proven email and phone
+        contacts of the caller's row and of the chosen row together. Of those, this call suspends the ones
+        this sign-in proves and may enter, and lists the rest in `remaining` with the kinds of contact
+        (`email`, `phone`) by which each knows the person; an empty list means done. Example: a person signs in
+        with Google and picks organization 1; organization 2 is released and organization 3, which knows only
+        his phone, is listed. He signs in with a code to the phone and picks organization 1 again, and
+        `remaining` is empty. If the sign-in proves none of the others, the answer is `403 sign_in_again`
+        (the sign-in predates the record it needs; sign in again with a provider that confirms the address, or with a code) or `403 login_confined_to_tenant`, with
+        nothing written, never a `200` that released nothing.
+
+
         An **owned** organization cannot be given up: `tenants.owner_user_id` is
         NOT NULL, so revoking the owner's membership would leave it ownerless.
         Ownership must be transferred (ADR-076) first. The refusal is checked
@@ -14851,6 +15701,19 @@ paths:
                   released:
                     type: integer
                     description: How many memberships were suspended.
+                  remaining:
+                    type: array
+                    description: >
+                      The other organizations this sign-in did not settle. Empty means the choice is complete;
+                      otherwise sign in with a contact of one of the listed kinds and choose again.
+                    items:
+                      type: object
+                      properties:
+                        tenant_id: { type: string, format: uuid }
+                        contact_kinds:
+                          type: array
+                          description: By which of the person's contacts this organization knows them.
+                          items: { type: string, enum: [email, phone] }
         '400': { description: '`tenant_required` — tenant_id is required.' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/PermissionCapExceeded' }
@@ -16077,6 +16940,11 @@ paths:
       x-realmid-human-only: true
       summary: Cmd-K typeahead across platforms and tenants (ADR-048 §4)
       description: |
+        Unchanged. Since the owner ruling of 2026-12-21 10:03 the console's
+        Cmd K calls `GET /me/search` for everyone, staff included, so this
+        route has no caller in the console; the SDKs' staff method
+        `admin.search` (go, ts, java) still wraps it.
+
         Prefix matches rank above substring matches; per-type cap so
         neither type crowds the other. Users are deliberately excluded
         from the typeahead surface (kept out of the user-PII path).
